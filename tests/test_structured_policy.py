@@ -70,6 +70,80 @@ class StructuredPolicyTests(unittest.TestCase):
         b=bound(base())
         for v in (1,None,{},[],"true",False):
             with self.subTest(value=v), self.assertRaises(ValueError):run("propose",{**b,"action":action(v)})
+    def test_impossible_singleton_replace_refused_before_frame(self):
+        for fmt in ("json","toml"):
+            path=f"prefs.{fmt}"
+            cases=[(b"false",False),(b"7",7),(br'"s\u0061me"',"same")]
+            if fmt=="json":
+                cases+=[(b"null",None)]
+            for literal,value in cases:
+                for shape in ([{"const":value},"null"] if value is None else [{"const":value}]):
+                    with self.subTest(fmt=fmt,literal=literal,shape=shape):
+                        b=base(fmt)
+                        raw=(b'{ "prefs": { "active": '+literal+b' }, "note": "preserve" }\n'
+                             if fmt=="json" else b"# preserve!\n[prefs]\nactive = "+literal+b" # old\n")
+                        b["files"][path]["base64"]=base64.b64encode(raw).decode()
+                        b["policy"]["shapes"]["flag"]=shape
+                        before=copy.deepcopy(b)
+                        with self.assertRaisesRegex(ValueError,"r1: singleton replacement would be a no-op"):
+                            run("frame",b)
+                        self.assertEqual(b,before)
+        # The entire policy fails, in either order, even with a valid add.
+        b=base();p=b["policy"];p["shapes"]["flag"]={"const":False}
+        add={**p["rules"][0],"path":["prefs","extra"],"op":"add"}
+        p["rules"].append(add)
+        for impossible_id in ("r1","r2"):
+            with self.assertRaisesRegex(ValueError,impossible_id+": singleton replacement would be a no-op"):
+                run("frame",b)
+            p["rules"].reverse()
+
+    def test_singleton_policy_preserves_types_and_feasible_edits(self):
+        for fmt in ("json","toml"):
+            path=f"prefs.{fmt}"
+            # Python equality alone would reject equal but differently typed
+            # values (False/0, True/1, 1.0/1); these are real changes.
+            cases=[(b"false",{"const":True},True),(b"false",{"const":0},0),
+                   (b"0",{"const":False},False),(b"true",{"const":1},1),
+                   (b"1.0",{"const":1},1),(b'"same"',{"const":"new"},"new"),
+                   (b"false","boolean",True),(b"1","integer",2)]
+            if fmt=="json":
+                cases.extend([(b"0","null",None),(b"null",{"const":1},1)])
+            for literal,shape,value in cases:
+                with self.subTest(fmt=fmt,literal=literal,shape=shape,value=value):
+                    b=base(fmt)
+                    head,tail=((b'{ "prefs": { "active": ',b' }, "note": "preserve" }\n') if fmt=="json"
+                               else (b"# preserve!\n[prefs]\nactive = ",b" # old\n"))
+                    b["files"][path]["base64"]=base64.b64encode(head+literal+tail).decode()
+                    b["policy"]["shapes"]["flag"]=shape
+                    initial=snapshot(b);d=bound(b)
+                    r=run("propose",{**d,"action":action(value),"include_rollback":True})
+                    candidate=ws.apply_patch(initial,r["diagnostic_patch"])
+                    self.assertEqual(candidate.files[path],ws.FileEntry(head+packed(value)+tail,initial.files[path].mode))
+                    self.assertEqual(ws.apply_patch(candidate,r["rollback_patch"]),initial)
+                    self.assertEqual(snapshot(b),initial)
+                    self.assertEqual(r["observed_checks"],0)
+                    self.assertEqual(run("inspect",{**d,"patch":r["diagnostic_patch"]})["policy_receipt"],r["policy_receipt"])
+        # Singleton adds are not subject to the no-op test, even if another
+        # field already has that value. Keep all rules in an atomic batch.
+        for fmt,value,shape in (("json",False,{"const":False}),("json",None,"null"),
+                                ("json",None,{"const":None}),("toml",False,{"const":False})):
+            with self.subTest(fmt=fmt,shape=shape):
+                b=base(fmt);path=f"prefs.{fmt}";p=b["policy"]
+                p["shapes"].update(flag={"const":True},extra=shape)
+                p["rules"].append({**p["rules"][0],"path":["prefs","extra"],"op":"add","shape":"extra"})
+                initial=snapshot(b);d=bound(b)
+                with self.assertRaisesRegex(ValueError,"exactly one value"):
+                    run("propose",{**d,"action":action(True)})
+                edits=[{"id":"r2","value":value},{"id":"r1","value":True}]
+                r=run("propose",{**d,"action":{"action":"propose","edits":edits},"include_rollback":True})
+                candidate=ws.apply_patch(initial,r["diagnostic_patch"])
+                expected=(b'{ "prefs": { "active": true, "extra": '+packed(value)+b' }, "note": "preserve" }\n'
+                          if fmt=="json" else b"# preserve!\n[prefs]\nactive = true # old\nextra = false\n")
+                self.assertEqual(candidate.files[path],ws.FileEntry(expected,initial.files[path].mode))
+                self.assertEqual([row["id"] for row in r["policy_receipt"]["changes"]],["r1","r2"])
+                self.assertEqual(ws.apply_patch(candidate,r["rollback_patch"]),initial)
+                self.assertEqual(snapshot(b),initial)
+
     def test_shape_metadata_closed_explicit_allowed(self):
         b=base();rule=b["policy"]["rules"][0];rule.update(path=["prefs","extra"],op="add")
         shape={"object":{"type":{"const":"boolean"}}};b["policy"]["shapes"]["flag"]=shape
