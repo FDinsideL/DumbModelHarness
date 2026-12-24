@@ -98,8 +98,8 @@ def compile_policy(policy, base):
         ancestors.update(key[:i] for i in range(2,len(key)))
         tree, addressable = sources[f]
         require(tuple(path[:-1]) in addressable, "policy parent must be an addressable existing object or explicit TOML table")
+        spec=shapes[shape]
         if formats[f]=="toml":
-            spec=shapes[shape]
             require(all(re.fullmatch(r"[A-Za-z0-9_-]+",k) for k in path), "TOML paths require bare keys")
             require(spec!="null" and not (type(spec) is dict and
                     ("object" in spec or spec.get("const",True) is None)), "TOML writes need a supported scalar")
@@ -107,10 +107,15 @@ def compile_policy(policy, base):
         require((path[-1] in target) == (op=="replace"), "policy precondition not met: add absent or replace present")
         r = {"id":f"r{i}", **row}
         if op=="replace":
-            require(type(target[path[-1]]) not in (list,dict) and not
-                    (type(shapes[shape]) is dict and "object" in shapes[shape]),
+            old=target[path[-1]]
+            require(type(old) not in (list,dict) and not
+                    (type(spec) is dict and "object" in spec),
                     "replace requires an existing scalar and a scalar shape; select individual members")
-            r["old"] = target[path[-1]]
+            # Replacements must change the typed value. A scalar singleton
+            # that already matches old leaves no admissible proposal.
+            require(not ((spec=="null" or keys(spec, ("const",))) and shape_matches(old,spec)),
+                    f"r{i}: singleton replacement would be a no-op")
+            r["old"] = old
         rules.append(r)
     require(set(formats) == {r["file"] for r in rules}, "each policy file needs a rule")
     canonical = json.dumps(policy, sort_keys=True, ensure_ascii=True, separators=(",",":"), allow_nan=False).encode()
