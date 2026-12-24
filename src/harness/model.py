@@ -23,6 +23,7 @@ _POLICY = (
     'No commands, paths or test verdicts.'
 )
 _MAX_FRAME = 1 << 20
+DEFAULT_INPUT_BYTE_LIMIT = 65536
 _MAX_REPLY = 1 << 20
 _MAX_ACTION = 262144
 
@@ -237,7 +238,7 @@ class Frame:
 
 
 def compose_frame(intent: str, visible_cases, spans: dict[str, str], witness=None, *,
-                  input_byte_limit: int = 65536, anchored: bool = False,
+                  input_byte_limit: int = DEFAULT_INPUT_BYTE_LIMIT, anchored: bool = False,
                   proposal_only: bool = False, allow_find: bool = False, allow_ranges: bool = False, unified_paths=()) -> Frame:
     """Caller supplies *current* spans and the one current witness, not a run transcript."""
     if not (type(intent) is str and intent.strip()

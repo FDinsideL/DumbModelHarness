@@ -415,7 +415,20 @@ def make_frame(contract, spans, shown, evidence=None, *, anchored=False, proposa
     if len(contract.read_paths)>1:
         visible["owner_scope"]={"read_only":[p for p in contract.read_paths if p not in contract.edit_paths],
                                 "editable":list(contract.edit_paths)}
-    return wire.compose_frame(contract.intent, visible, display, evidence, anchored=anchored, proposal_only=proposal_only, allow_find=allow_find, allow_ranges=bool(issued),unified_paths=tuple(sorted(full_diff_paths(unified_tree,spans,shown,issued=issued)&set(contract.edit_paths))) if unified_tree is not None else ())
+    options = dict(anchored=anchored, proposal_only=proposal_only, allow_find=allow_find,
+                   allow_ranges=bool(issued), unified_paths=tuple(sorted(full_diff_paths(unified_tree,spans,shown,issued=issued)&set(contract.edit_paths))) if unified_tree is not None else ())
+    frame = wire.compose_frame(contract.intent, visible, display, evidence, **options)
+    if owner_label is not None:
+        # Same validated grant and already shown bytes, not another edit grant.
+        key, span = next(iter(spans.items())); grant = owner_regions[0]
+        region = visible["owner_edit_regions"]
+        marked = {**region, "shown_replace_text": {key: span.old[grant["current_start"]:grant["current_stop"]].decode("utf-8")}}
+        extra = wire._size(wire._json(marked)) - wire._size(wire._json(region))
+        # Bound the entire serialized addition by the existing old-anchor byte limit, never clip it.
+        if extra <= anchors.MAX_ANCHOR_BYTES and frame.prompt_bytes + extra <= wire.DEFAULT_INPUT_BYTE_LIMIT:
+            visible["owner_edit_regions"] = marked
+            return wire.compose_frame(contract.intent, visible, display, evidence, **options)
+    return frame
 
 
 def unissued_catalog(spans, shown):
