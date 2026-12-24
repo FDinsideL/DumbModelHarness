@@ -116,6 +116,106 @@ class AnchorTests(unittest.TestCase):
             a.apply(tree2, win2, set(win2), [edit("a", "ab"), edit("b", "")])
         self.assertEqual(tree.files["unit.py"].data, b"first | second | third")
 
+        # Single-separator seams: both a literal replacement and two disjoint
+        # deletions can fuse CR/LF. A complete alias must not widen a local edit.
+        for sep in (b"\n", b"\r"):
+            tail = b"\rxy" + sep
+            raw = b"A" * (1600-len(tail)) + tail + b"zw\nuntouched\n"
+            tree, windows = fixture(raw)
+            left, right = windows
+            self.assertEqual(windows[left].stop, 1600)
+            whole, _ = e.regions.coalesce(windows, set(windows), 0, full_visibility=True)
+            spans = {**windows, **whole}
+            alias, = whole
+            if sep == b"\n":
+                key, old, new, pair = left, "y", "\r", ("x", "y")
+            else:
+                key, old, new, pair = right, "z", "\n", ("z", "w")
+            direct = edit(old, new, key)
+            drops = [edit(s, "", key) for s in pair]
+            for batch in ([direct], drops, drops[::-1], [edit("untouched", "ok", alias), direct]):
+                with self.subTest(sep=sep, batch=batch):
+                    with self.assertRaises(a.AnchorError) as err:
+                        a.apply(tree, spans, set(spans), batch)
+                    self.assertEqual(err.exception.code, "anchor_spans_protected_line_ending")
+                    self.assertFalse(err.exception.detail["applied"])
+                    self.assertEqual(tree.files["unit.py"].data, raw)
+            # Each deletion is fine alone. The same seam edit is legal via
+            # the complete grant, even alongside an unrelated local edit.
+            for drop in drops:
+                result = a.apply(tree, spans, {key}, [drop])
+                self.assertEqual(result.files["unit.py"].data, raw.replace(drop["old"].encode(), b""))
+            result = a.apply(tree, spans, set(spans), [edit(old, new, alias), edit("untouched", "ok", right)])
+            self.assertEqual(result.files["unit.py"].data, raw.replace(old.encode(), new.encode()).replace(b"untouched", b"ok"))
+
+        # An alias may intentionally remove the exact protected separator.
+        # Do not confuse a different LF/CR revealed by disjoint cuts with it.
+        # Conversely an alias that retains the boundary-facing separator must
+        # not launder a partial edit combining it into CRLF.
+        for raw, local_side, local_old, global_old, across, kept in (
+            (b"A"*1596 + b"\rPQ\nY\nZ\n", 0, "Q", "P", "\nY", "\nX"),
+            (b"A"*1596 + b"W\rV\rPQ\nZ\n", 1, "P", "Q", "V\r", "X\r"),
+        ):
+            tree, windows = fixture(raw)
+            left, right = windows
+            self.assertEqual(windows[left].stop, 1600)
+            whole, _ = e.regions.coalesce(windows, set(windows), 0, full_visibility=True)
+            spans = {**windows, **whole}
+            alias, = whole
+            local = edit(local_old, "", (left, right)[local_side])
+            global_drop = edit(global_old, "", alias)
+            for replacement in ("", kept):
+                crossing = edit(across, replacement, alias)
+                global_edits = [global_drop, crossing]
+                # Both arms are independently legal.
+                self.assertEqual(a.apply(tree, spans, set(spans), [local]).files["unit.py"].data,
+                                 raw.replace(local_old.encode(), b""))
+                self.assertEqual(a.apply(tree, spans, set(spans), global_edits).files["unit.py"].data,
+                                 raw.replace(global_old.encode(), b"").replace(across.encode(), replacement.encode()))
+                batch = [local, *global_edits]
+                for ordered in (batch, batch[::-1]):
+                    with self.subTest(raw_tail=raw[1596:], replacement=replacement, batch=ordered):
+                        if replacement:
+                            with self.assertRaisesRegex(a.AnchorError, "protected_line_ending"):
+                                a.apply(tree, spans, set(spans), ordered)
+                        else:
+                            result = a.apply(tree, spans, set(spans), ordered)
+                            expected = raw.replace(local_old.encode(), b"").replace(global_old.encode(), b"").replace(across.encode(), b"")
+                            self.assertIn(b"\r\n", expected)
+                            self.assertEqual(result.files["unit.py"].data, expected)
+                            self.assertEqual(w.apply_patch(tree, w.patch(tree, result)).digest, result.digest)
+                        self.assertEqual(tree.files["unit.py"].data, raw)
+
+            # Swap the grants: a complete-file cut now touches the separator
+            # itself, while the partial cut is not adjacent. The complete
+            # grant is relevant to the join, not an unrelated alias.
+            local = edit(global_old, "", (left, right)[local_side])
+            adjacent = edit(local_old, "", alias)
+            for single in (local, adjacent):
+                result = a.apply(tree, spans, set(spans), [single])
+                self.assertEqual(result.files["unit.py"].data,
+                                 raw.replace(single["old"].encode(), b""))
+            expected = raw.replace(global_old.encode(), b"").replace(local_old.encode(), b"")
+            self.assertIn(b"\r\n", expected)
+            for ordered in ([local, adjacent], [adjacent, local]):
+                with self.subTest(raw_tail=raw[1596:], adjacent_alias=ordered):
+                    result = a.apply(tree, spans, set(spans), ordered)
+                    self.assertEqual(result.files["unit.py"].data, expected)
+                    self.assertEqual(w.apply_patch(tree, w.patch(tree, result)).digest, result.digest)
+                    self.assertEqual(tree.files["unit.py"].data, raw)
+
+        # Extra CR/LF on either side of an intact protected CRLF do not fuse
+        # with that separator. A final LF at file EOF is not protected either.
+        raw = split_source(b"\r\n")
+        tree, spans = fixture(raw)
+        left, right = spans
+        edits = [edit("'눈'", "'눈'\r", left), edit("def", "\ndef", right)]
+        got = a.apply(tree, spans, set(spans), edits)
+        self.assertEqual(got.files["unit.py"].data, raw.replace(b"\r\ndef", b"\r\r\n\ndef"))
+        tree, spans = fixture(b"end\n")
+        got = a.apply(tree, spans, set(spans), [edit("end", "end\r")])
+        self.assertEqual(got.files["unit.py"].data, b"end\r\n")
+
     def test_wire_rejects_legacy_and_unbounded_invalid_inputs(self):
         self.assertEqual(a.parse_action('{"action":"read","span":"s"}')["span"], "s")
         self.assertEqual(a.parse_action('{"action":"decline","reason":"not enough data"}')["action"], "decline")
