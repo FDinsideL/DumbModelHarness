@@ -126,16 +126,36 @@ def suggest_windows(snapshot,contract,literal,*,remaining=MAX_BYTES,path=None,ra
                   unrenderable_seed_hits=unrenderable)
 
     def payload(chosen):
-        # Merge contiguous admitted rows only. Distinct windows cannot overlap.
-        # Group metadata is cheap: at most six seed neighborhoods of nine rows.
+        # Collect contiguous admitted rows; distinct windows cannot overlap.
+        # Keep compact runs when they fit, otherwise partition without losing
+        # adjacent hits or leaving a context-only window at a split.
         groups=[]
         for p,i in sorted(chosen):
             if groups and groups[-1][0]==p and groups[-1][2]+1==i:
                 groups[-1]=(p,groups[-1][1],i)
             else:
                 groups.append((p,i,i))
-        items=[];raw_total=0
+        bounded=[]
         for p,lo,hi in groups:
+            if hi-lo+1<=le.MAX_LINES and table[p,hi][2]-table[p,lo][1]<=le.MAX_VIEW_BYTES:
+                bounded.append((p,lo,hi));continue
+            # At most six seed neighborhoods of nine rows. Find the fewest
+            # complete hit-containing windows for each suffix; on equal counts
+            # prefer the longer first window. A greedy split can orphan context.
+            best={hi+1:()}
+            for i in range(hi,lo-1,-1):
+                hit=False
+                for j in range(i,min(hi+1,i+le.MAX_LINES)):
+                    if table[p,j][2]-table[p,i][1]>le.MAX_VIEW_BYTES:break
+                    hit |= (p,j) in matching
+                    if not hit or j+1 not in best:continue
+                    option=((p,i,j),)+best[j+1]
+                    if i not in best or len(option)<=len(best[i]):
+                        best[i]=option
+            if lo not in best:return None,0,False
+            bounded.extend(best[lo])
+        items=[];raw_total=0
+        for p,lo,hi in bounded:
             a,z=table[p,lo][1],table[p,hi][2]
             e=snapshot.files[p]
             raw=e.data[a:z];raw_total+=len(raw)
