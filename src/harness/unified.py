@@ -26,9 +26,13 @@ def _blob_id(data):
     return sha1(b'blob ' + str(len(data)).encode('ascii') + b'\0' + data, usedforsecurity=False).hexdigest()
 
 
-def _line_geometry(data):
+def _line_geometry(data, *, record_markers=False):
+    # MAX_LINE counts exact bytes before LF (including CR in CRLF).
+    # A possible body record has one additional wire marker. File headers
+    # also start with '-' or '+', so their cap is checked when parsed.
     return (b'\r' not in data.replace(b'\r\n', b'')
-            and all(len(x) <= MAX_LINE for x in data.split(b'\n')))
+            and all(len(x) <= MAX_LINE + int(record_markers and x.startswith((b' ', b'+', b'-')))
+                    for x in data.split(b'\n')))
 
 def supports_path(path, data):
     """Text geometry only; not an authority grant nor assurance a particular edit can match."""
@@ -88,6 +92,8 @@ def _assemble(current, allowed_paths, lines, recovery):
                       and any(c != '0' for c in index[1]) and any(c != '0' for c in index[2]),
                       'unsupported Git blob index')
         _need(i + 1 < len(lines) and lines[i].startswith('--- a/'), 'expected standard file header')
+        _need(all(len(row.encode()) - 1 <= MAX_LINE for row in lines[i:i+2]),
+              'unified input limit or unsupported line geometry')
         path = lines[i][6:-1]
         _need(path in allowed_paths and path not in touched, 'ungranted or repeated file')
         _need(lines[i+1] == '+++ b/' + path + '\n' and git in (None, f'diff --git a/{path} b/{path}\n'), 'unsupported path or metadata')
@@ -174,7 +180,7 @@ def propose(base, current, contract, wire: bytes, *, expected_current: str, allo
     _need(all(base.files[p].mode == v.mode and (p in current.editable or v == base.files[p]) for p, v in current.files.items()), 'protected input changed')
     _need(type(wire) is bytes and 0 < len(wire) <= MAX_WIRE and b'\0' not in wire, 'invalid or oversized unified action')
     lf_added = not wire.endswith(b'\n'); transport = wire + (b'\n' if lf_added else b'')
-    _need(len(transport) <= MAX_WIRE and transport.count(b'\n') <= MAX_ROWS and _line_geometry(transport), 'unified input limit or unsupported line geometry')
+    _need(len(transport) <= MAX_WIRE and transport.count(b'\n') <= MAX_ROWS and _line_geometry(transport, record_markers=True), 'unified input limit or unsupported line geometry')
     lines = ws._lines(ws._text(transport))
     try:
         entries,touched,hunks,normalized,git_index = _assemble(current,allowed_paths,lines,False)

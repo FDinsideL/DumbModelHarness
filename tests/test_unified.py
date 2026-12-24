@@ -30,6 +30,90 @@ class NativeUnified(unittest.TestCase):
     def test_crlf_and_no_terminal_lf(self):
         self.setup('첫\r\nlast'.encode());r=self.diff('@@ -50,8 +50,7 @@\n 첫\r\n-last\n\\ No newline at end of file\n+끝\n\\ No newline at end of file'.encode());out,_,_=self.submit(r);self.assertEqual(out.files['a.py'].data,'첫\r\n끝'.encode())
         with self.assertRaises(ValueError):self.submit(self.diff(b'@@ -1 +1 @@\n-last\n+new\n'))
+    def test_at_cap_body_records_preserve_physical_bytes(self):
+        # The LF delimiter is excluded from MAX_LINE; CR in CRLF is included.
+        # Headerlike body text and multibyte contents still count as raw bytes.
+        for sep in (b'\n', b'\r\n', b''):
+            for size in (u.MAX_LINE-1, u.MAX_LINE):
+                prefix=b'-- '+('눈'.encode())
+                old=prefix+b'x'*(size-len(prefix)-int(sep==b'\r\n'))+sep
+                new=b'++ '+old[3:]
+                self.assertTrue(u.supports_path('a.py',old))
+                def record(marker, row):
+                    return marker+row if row.endswith(b'\n') else marker+row+b'\n\\ No newline at end of file\n'
+                neighbor=b'top'+(sep or b'\n')
+                changed=b'TOP'+(sep or b'\n')
+                for before, expected, records in (
+                    (old,new,record(b'-',old)+record(b'+',new)),
+                    (neighbor+old,changed+old,record(b'-',neighbor)+record(b'+',changed)+record(b' ',old)),
+                ):
+                    self.setup(before)
+                    count=1 if before==old else 2
+                    for recover in (False,True):
+                        with self.subTest(sep=sep,size=size,context=count==2,recover=recover):
+                            start=99 if recover else 1
+                            header=f'@@ -{start},{count} +{start},{count} @@\n'.encode()
+                            raw=self.diff(header+records)
+                            self.assertLess(len(raw),u.MAX_WIRE)
+                            c,p,r=self.submit(raw)
+                            self.assertEqual(c.files['a.py'],w.FileEntry(expected,0o640))
+                            self.assertEqual(c.files['b.py'],self.b.files['b.py'])
+                            self.assertEqual(c.files['note'],self.b.files['note'])
+                            self.assertEqual(w.apply_patch(self.b,p),c)
+                            self.assertEqual(w.apply_patch(c,w.patch(c,self.b)),self.b)
+                            self.assertEqual(self.b.files['a.py'].data,before)
+                            self.assertEqual(r['mode'],'normalized_hunk_headers' if recover else 'exact_coordinates')
+                            self.assertEqual(r['raw_sha256'],sha256(raw).hexdigest())
+                            self.assertEqual(r['observed_checks'],0)
+                            with self.assertRaises(ValueError):self.submit(raw,grant=frozenset({'b.py'}))
+
+    def test_marker_overhead_does_not_expand_body_metadata_or_wire_limits(self):
+        self.setup(b'one\n')
+        header=b'@@ -1 +1 @@'
+        good=b'-one\n+new\n'
+        # Hunk metadata has no extra marker allowance, even at exact geometry.
+        at_cap=header+b' '+b'h'*(u.MAX_LINE-len(header)-1)
+        self.assertEqual(self.submit(self.diff(at_cap+b'\n'+good))[0].files['a.py'].data,b'new\n')
+        with self.assertRaisesRegex(ValueError,'unsupported line geometry'):
+            self.submit(self.diff(at_cap+b'h\n'+good))
+        # Both file header markers are structural, not hunk body markers.
+        long_name=b'x'*(u.MAX_LINE-5)
+        for first,second in ((b'--- a/'+long_name,b'+++ b/a.py'),
+                             (b'--- a/a.py',b'+++ b/'+long_name)):
+            with self.assertRaisesRegex(ValueError,'unsupported line geometry'):
+                self.submit(first+b'\n'+second+b'\n'+header+b'\n'+good)
+        for sep in (b'\n',b'\r\n',b''):
+            over=b'x'*(u.MAX_LINE+1-int(sep==b'\r\n'))+sep
+            self.assertFalse(u.supports_path('a.py',over))
+            record=over if sep else over+b'\n\\ No newline at end of file\n'
+            with self.assertRaisesRegex(ValueError,'unsupported line geometry'):
+                self.submit(self.diff(header+b'\n-one\n+'+record))
+            # An untouched unsupported source line is still ineligible even
+            # when no submitted record itself exceeds the body size limit.
+            self.setup(b'one\n'+over)
+            with self.assertRaisesRegex(ValueError,'unsupported source geometry'):
+                self.submit(self.diff(header+b'\n'+good))
+            self.setup(b'one\n')
+
+        old=b'x'*u.MAX_LINE+b'\n'
+        new=b'y'*u.MAX_LINE+b'\n'
+        self.setup(old)
+        records=b'-'+old+b'+'+new
+        room=u.MAX_WIRE-len(self.diff(header+b'\n'+records))
+        heading=header+b' '+b'h'*(room-1)
+        self.assertLess(len(heading),u.MAX_LINE)
+        raw=self.diff(heading+b'\n'+records)
+        self.assertEqual(len(raw),u.MAX_WIRE)
+        self.assertEqual(self.submit(raw)[0].files['a.py'].data,new)
+        with self.assertRaisesRegex(ValueError,'oversized unified action'):
+            self.submit(self.diff(heading+b'h\n'+records))
+        # A one-byte transport repair must still fit inside MAX_WIRE.
+        shorter=raw[:-1]
+        self.assertTrue(self.submit(shorter)[2]['transport_lf_added'])
+        self.assertEqual(len(shorter),u.MAX_WIRE-1)
+        with self.assertRaisesRegex(ValueError,'unified input limit'):
+            self.submit(self.diff(heading+b'h\n'+records[:-1]))
+
     def test_ambiguous_overlap_reorder_and_full_new_present(self):
         self.setup(b'A\nA\nA\nZ\n');cases=[b'@@ -99,2 +99 @@\n-A\n-A\n+B\n',b'@@ -3 +3 @@\n-Z\n+one\n@@ -3 +3 @@\n-Z\n+two\n',b'@@ -3 +3 @@\n-Z\n+A\n',b'@@ -3 +3 @@\n-Z\n+one\n@@ -3,4 +3 @@\n-A\n-A\n-A\n+B\n',b'@@ -99,0 +99 @@\n+new\n']
         for x in cases:
