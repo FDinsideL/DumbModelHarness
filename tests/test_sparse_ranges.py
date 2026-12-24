@@ -267,7 +267,7 @@ class NativeSparseRangeTests(unittest.TestCase):
                 self.assertNotIn('Traceback',r['reason'])
                 self.unchanged()
 
-    def test_repetitive_context_refuses_oversized_canonical_patch_even_from_small_action(self):
+    def test_repetitive_context_compacts_local_edits_but_keeps_canonical_cap(self):
         repo=self.root/'repetitive'
         repo.mkdir()
         files=[f'p{i}.py' for i in range(5)]
@@ -282,13 +282,35 @@ class NativeSparseRangeTests(unittest.TestCase):
                                  'sources':[{'id':'owner','origin':'owner','text':intent}]}))
         original=w.capture(repo,files,files)
         would_be=w.Snapshot({p:w.FileEntry(after,0o644) for p in files},original.editable)
-        # Existing ordinary canonicalization of repeated text can expand far
-        # beyond the model's small action. Fail closed; do not widen output.
-        self.assertGreater(len(w.patch(original,would_be).encode()),24000)
+        # Positional canonicalization avoids needless expansion for these
+        # equal-row-count replacements, without widening the output cap.
+        self.assertLessEqual(len(w.patch(original,would_be).encode()),24000)
+        self.assertLessEqual(len(w.patch(would_be,original).encode()),24000)
         flags=['--repo',str(repo),'--contract',str(cp),*self.args_for([(p,211,211) for p in files])]
         rc,f=self.cmd('frame',*flags)
         self.assertEqual(rc,0,f);self.assertEqual(f['source_bytes'],80)
         self.action.write_text(json.dumps({'action':'propose','edits':[{'view':v,'first':1,'last':1,'new_lines':['flag = "after"']} for v in f['view_ids']]}))
+        rc,r=self.cmd('propose',*flags,'--frame-digest',f['frame_digest'],'--base-digest',f['base'],
+                      '--contract-digest',f['contract'],'--action',str(self.action))
+        self.assertEqual(rc,0,r)
+        self.assertEqual((r['status'],r['observed_checks']),('unverified',0))
+        self.assertEqual(w.apply_patch(original,r['diagnostic_patch']),would_be)
+        self.assertEqual(w.apply_patch(would_be,w.patch(would_be,original)),original)
+        self.assertEqual(w.capture(repo,files,files),original)
+
+        # Four genuinely long removed rows cannot fit in the canonical diff,
+        # even though all source windows and the small action do fit.
+        long_row=b'# '+b'x'*6997+b'\n'
+        for p in files[:4]:
+            (repo/p).write_bytes(long_row)
+        original=w.capture(repo,files,files)
+        would_be=w.Snapshot({**original.files,**{p:w.FileEntry(b'# shorter\n',0o644) for p in files[:4]}},original.editable)
+        self.assertGreater(len(w.patch(original,would_be).encode()),24000)
+        self.assertGreater(len(w.patch(would_be,original).encode()),24000)
+        flags=['--repo',str(repo),'--contract',str(cp),*self.args_for([(p,1,1) for p in files[:4]])]
+        rc,f=self.cmd('frame',*flags)
+        self.assertEqual(rc,0,f);self.assertEqual(f['source_bytes'],28000)
+        self.action.write_text(json.dumps({'action':'propose','edits':[{'view':v,'first':1,'last':1,'new_lines':['# shorter']} for v in f['view_ids']]}))
         rc,r=self.cmd('propose',*flags,'--frame-digest',f['frame_digest'],'--base-digest',f['base'],
                       '--contract-digest',f['contract'],'--action',str(self.action))
         self.deny(rc,r)

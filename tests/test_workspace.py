@@ -234,6 +234,93 @@ class PortableWorkspaceTests(unittest.TestCase):
             with self.assertRaises(w.ScopeDenied):
                 w.Snapshot({key:file},frozenset())
 
+        # Independently reconstruct historical LF-delimited difflib output;
+        # exact legacy replay remains supported even when new output compacts.
+        import difflib
+        name="portable.py"
+        def snapshot(raw):
+            return w.Snapshot({name:w.FileEntry(raw,0o640),"guard":w.FileEntry(b"unchanged",0o444)},frozenset({name}))
+        def legacy(x,y,context=3,path=name):
+            def rows(raw):
+                parts=raw.decode().split("\n")
+                return [v+"\n" for v in parts[:-1]]+([parts[-1]] if parts[-1] else [])
+            return "".join(row if row.endswith("\n") else row+"\n\\ No newline at end of file\n"
+                           for row in difflib.unified_diff(rows(x),rows(y),"a/"+path,"b/"+path,n=context,lineterm="\n"))
+        repeated_row=b"# compact repeats\n"
+        short=repeated_row*220
+        changed=short[:len(short)//2]+b"# added row\n"+short[len(short)//2:]
+        for before,after in ((b"a\r\nb",b"z\r\nb"),(short,changed),
+                             (short,repeated_row*100+b"# change compact line\n"+repeated_row*119)):
+            a,b=snapshot(before),snapshot(after)
+            prior=legacy(before,after)
+            self.assertLessEqual(len(prior.encode()),24000)
+            self.assertEqual(w.patch(a,b),prior)
+            self.assertEqual(w.apply_patch(a,prior),b)
+        # At exactly the existing trigger, retain even the larger legacy
+        # geometry. One byte over may choose a shorter positional form.
+        row=b"#"+b"r"*99+b"\n"
+        repeated=row*260
+        before_rows=[row]*260
+        small=b"".join(before_rows[:145])+b"# change\n"+b"".join(before_rows[146:])
+        pad=24000-len(legacy(repeated,small).encode())
+        self.assertGreaterEqual(pad,0)
+        for extra in (0,1):
+            updated=b"".join(before_rows[:145])+b"# change"+b"x"*(pad+extra)+b"\n"+b"".join(before_rows[146:])
+            prior=legacy(repeated,updated)
+            self.assertEqual(len(prior.encode()),24000+extra)
+            a,b=snapshot(repeated),snapshot(updated)
+            chosen=w.patch(a,b)
+            if extra:self.assertLess(len(chosen.encode()),24000)
+            else:self.assertEqual(chosen,prior)
+            self.assertEqual(w.apply_patch(a,chosen),b)
+            self.assertEqual(w.apply_patch(a,prior),b)
+        for sep in (b"\n",b"\r\n"):
+            with self.subTest(compaction=sep):
+                row=b"#"+b"r"*99+sep
+                parts=[row]*360+[b"# terminal"]
+                other=parts.copy();other[172]=b"# changed center"+sep;other[-1]=b"# changed EOF"
+                before,after=b"".join(parts),b"".join(other)
+                a,b=snapshot(before),snapshot(after)
+                for x,y,xraw,yraw in ((a,b,before,after),(b,a,after,before)):
+                    prior=legacy(xraw,yraw)
+                    self.assertGreater(len(prior.encode()),24000)
+                    chosen=w.patch(x,y)
+                    self.assertLess(len(chosen.encode()),24000)
+                    self.assertIn("@@ -170,7 +170,7 @@",chosen)
+                    self.assertIn("\\ No newline at end of file\n",chosen)
+                    self.assertEqual(w.apply_patch(x,prior),y)
+                    self.assertEqual(w.apply_patch(x,chosen),y)
+                    self.assertEqual(w.patch(x,y),chosen)
+                    with self.assertRaisesRegex(w.WorkspaceError,"noncanonical"):
+                        w.apply_patch(x,legacy(xraw,yraw,context=0))
+                    with self.assertRaisesRegex(w.WorkspaceError,"target offset"):
+                        w.apply_patch(x,chosen.replace("@@ -170,7 +170,7 @@","@@ -170,7 +171,7 @@",1))
+                    wrong=chosen.replace(" "+row.decode()," # wrong"+sep.decode(),1)
+                    self.assertNotEqual(wrong,chosen)
+                    with self.assertRaises(w.SourceChanged):
+                        w.apply_patch(x,wrong)
+                    with mock_patch.object(w,"MAX_DIFF",len(prior.encode())-1):
+                        with self.assertRaisesRegex(w.WorkspaceError,"patch byte limit"):
+                            w.patch(x,y)
+                self.assertEqual(a.files["guard"],b.files["guard"])
+                self.assertEqual(a.files[name].mode,b.files[name].mode)
+                # Unequal LF-row counts retain historical output, not a
+                # positional alternative. The exact old patch still replays.
+                repeated=b"".join(parts[:-1])
+                inserted=b"".join(parts[:172])+b"# inserted"+sep+b"".join(parts[172:-1])
+                prior=legacy(repeated,inserted)
+                self.assertGreater(len(prior.encode()),24000)
+                self.assertEqual(w.patch(snapshot(repeated),snapshot(inserted)),prior)
+                self.assertEqual(w.apply_patch(snapshot(repeated),prior),snapshot(inserted))
+                # A mixed batch with any unequal-row-count file also retains
+                # the legacy whole patch, not per-file mixed canonical forms.
+                extra="z-other.py"
+                aa=w.Snapshot({**a.files,extra:w.FileEntry(b"x\n",0o644)},a.editable|{extra})
+                bb=w.Snapshot({**b.files,extra:w.FileEntry(b"x\ny\n",0o644)},aa.editable)
+                prior=legacy(before,after)+legacy(b"x\n",b"x\ny\n",path=extra)
+                self.assertEqual(w.patch(aa,bb),prior)
+                self.assertEqual(w.apply_patch(aa,prior),bb)
+
     def test_unsupported_live_capture_does_not_disable_core_or_open_paths(self):
         for platform_name in ("darwin","win32"):
             with mock_patch.object(w.sys,"platform",platform_name), mock_patch.object(w.os,"open",side_effect=AssertionError("must not read source")):

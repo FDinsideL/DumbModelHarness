@@ -88,9 +88,13 @@ There are at most 16 non-overlapping windows, 8 KiB/200 rows per window,
 32 KiB of displayed source and 64 KiB of rendered messages **per frame**.
 The external caller must charge repeated/extra displays against its own cumulative
 budget; the stateless CLI does not track disclosure history or provider tokens.
-The action and canonical diagnostic patch/inverse are each bounded to 24,000 bytes;
-even a small edit to highly repetitive source can exceed the canonical patch cap.
-The existing full-source, per-file, runner, and strict `check` limits are unchanged.
+The action and canonical diagnostic patch/inverse are each bounded to 24,000 bytes.
+For equal LF-row-count replacements in every changed file, the host may select a
+smaller deterministic positional diff when the legacy output exceeds that limit.
+Compact legacy output and exact historical canonical replay remain unchanged.
+This is not optimal diff compression; genuinely large edits or other repetitive
+source can still exceed the cap. The existing full-source, per-file, runner,
+and strict `check` limits are unchanged.
 
 The result is an **unverified diagnostic proposal**, including canonical forward
 patch and inverse hash for the host. Canonical diff context can include nearby

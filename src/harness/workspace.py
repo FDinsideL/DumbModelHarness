@@ -380,8 +380,41 @@ def edit_exact(base: Snapshot, path: str, expected_sha256: str,
     return Snapshot({**base.files, path: FileEntry(updated, item.mode)}, base.editable)
 
 
-def patch(base: Snapshot, candidate: Snapshot) -> str:
-    """Canonical unified diff of captured working files -> candidate, never HEAD."""
+def _positional_rows(old, new, name):
+    """Equal LF-row counts only; linear positional scan with three context rows."""
+    windows = []
+    for i, (a, b) in enumerate(zip(old, new)):
+        if a == b:
+            continue
+        lo, hi = max(0, i-3), min(len(old), i+4)
+        if windows and lo <= windows[-1][1]:
+            windows[-1] = (windows[-1][0], hi)
+        else:
+            windows.append((lo, hi))
+    if not windows:
+        return
+    yield "--- a/" + name + "\n"
+    yield "+++ b/" + name + "\n"
+    for lo, hi in windows:
+        interval = str(lo+1) if hi-lo == 1 else f"{lo+1},{hi-lo}"
+        yield f"@@ -{interval} +{interval} @@\n"
+        i = lo
+        while i < hi:
+            if old[i] == new[i]:
+                yield " " + old[i]
+                i += 1
+            else:
+                j = i+1
+                while j < hi and old[j] != new[j]:
+                    j += 1
+                for row in old[i:j]:
+                    yield "-" + row
+                for row in new[i:j]:
+                    yield "+" + row
+                i = j
+
+
+def _render_patch(base, candidate, *, positional=False):
     if base.files.keys() != candidate.files.keys() or base.editable != candidate.editable:
         raise ScopeDenied("added/deleted paths or altered scope unsupported")
     out = []
@@ -392,16 +425,39 @@ def patch(base: Snapshot, candidate: Snapshot) -> str:
             continue
         if name not in base.editable or new.mode != old.mode:
             raise ScopeDenied("path or mode change out of scope")
-        rows = difflib.unified_diff(_lines(_text(old.data)), _lines(_text(new.data)),
-                                    "a/" + name, "b/" + name, n=3, lineterm="\n")
+        before, after = _lines(_text(old.data)), _lines(_text(new.data))
+        if positional:
+            if len(before) != len(after):
+                return None
+            rows = _positional_rows(before, after, name)
+        else:
+            rows = difflib.unified_diff(before, after, "a/" + name, "b/" + name, n=3, lineterm="\n")
         for row in rows:
             if not row.endswith("\n"):
                 row += "\n" + _NO_NL
             size += len(row.encode("utf-8"))
             if size > MAX_DIFF:
+                if positional:
+                    return None
                 raise WorkspaceError("patch byte limit")
             out.append(row)
     return "".join(out)
+
+
+def _preferred_patch(base, candidate, legacy):
+    # The existing sparse-range 24,000-byte cap is a selection trigger, not a
+    # new admission limit. Legacy must already have fitted MAX_DIFF.
+    size = len(legacy.encode("utf-8"))
+    if size > 24000:
+        compact = _render_patch(base, candidate, positional=True)
+        if compact is not None and len(compact.encode("utf-8")) < size:
+            return compact
+    return legacy
+
+
+def patch(base: Snapshot, candidate: Snapshot) -> str:
+    """Canonical unified diff of captured working files -> candidate, never HEAD."""
+    return _preferred_patch(base, candidate, _render_patch(base, candidate))
 
 
 def apply_patch(base: Snapshot, diff: str) -> Snapshot:
@@ -470,7 +526,10 @@ def apply_patch(base: Snapshot, diff: str) -> Snapshot:
             raise WorkspaceError("file byte limit")
         entries[name] = FileEntry(data, entries[name].mode)
     candidate = Snapshot(entries, base.editable)
-    if patch(base, candidate) != diff:
+    # Replay only the exact historical legacy form or the exact preferred
+    # canonical form. Parsing, coordinates, old text and modes are unchanged.
+    legacy = _render_patch(base, candidate)
+    if legacy != diff and _preferred_patch(base, candidate, legacy) != diff:
         raise WorkspaceError("noncanonical or no-op patch")
     return candidate
 
