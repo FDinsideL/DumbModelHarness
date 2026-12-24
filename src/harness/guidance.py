@@ -36,6 +36,7 @@ def _combined(snapshot,contract,witness,others,spans,shown,spare_reads):
         possible.extend(meta["locations"][1:])
         incomplete |= meta.get("widen") is True
     initial=set(shown)
+    bounds={}
     limit=8 if others else 3
     approved={s.id for s in contract.sources if s.origin=="owner" or
               (s.origin=="repo" and s.approved_by is not None)}
@@ -46,8 +47,25 @@ def _combined(snapshot,contract,witness,others,spans,shown,spare_reads):
         guards=[c.id for c in contract.cases if c.required and c.kind=="preserve"
                 and c.source_id in approved and len(c.argv)==3 and c.argv[0]=="python"
                 and (c.argv[1],c.argv[2]) in names]
+        # The definition's start span is not necessarily its whole source.
+        # Check the exact current bytes in the final/prospective served union.
+        covered={}; paths={p for p,_ in names}
+        for key in initial|{loc["issued"] for loc in leads}:
+            span=spans.get(key)
+            if span is None or span.path not in paths:continue
+            raw=snapshot.files[span.path].data
+            if 0<=span.start<span.stop<=len(raw) and span.old==raw[span.start:span.stop]:
+                covered.setdefault(span.path,[]).append((span.start,span.stop))
+        projected=[]
+        for loc in leads:
+            cursor,stop=bounds[loc["path"],loc["start"],loc["end"]]
+            for lo,hi in sorted(covered.get(loc["path"],())):
+                if lo>cursor:break
+                cursor=max(cursor,hi)
+                if cursor>=stop:break
+            projected.append(loc if cursor>=stop else {**loc,"definition_complete":False})
         hint={"basis":"static call sites, not an execution trace",
-              "locations":leads,"preserve_case_ids":guards[:4]}
+              "locations":projected,"preserve_case_ids":guards[:4]}
         if omitted or len(guards)>4:hint["incomplete_static_resolution"]=True
         return hint
 
@@ -67,6 +85,7 @@ def _combined(snapshot,contract,witness,others,spans,shown,spare_reads):
         keys=[k for k,v in spans.items() if v.path==path and v.start<=i<v.stop]
         if len(keys)!=1:
             incomplete=True;continue
+        bounds[path,loc["start"],loc["end"]]=(i,sum(len(x) for x in lines[:loc["end"]]))
         eligible.append({**loc,"issued":keys[0]})
 
     def select(bounded):
