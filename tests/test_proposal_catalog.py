@@ -132,6 +132,92 @@ class ProposalCatalogTests(unittest.TestCase):
         with self.assertRaisesRegex(anchors.AnchorError,'overlap'):
             action(b,c,[denied,denied],[key])
 
+        # A case-free proposal retains its initial read-only guide and adds
+        # the one complete writable target if the existing frame cap permits.
+        guide,target='a-guide.py','z-settings.py'
+        raw=b'# keep header\nrate = 1\n# keep footer\n'
+        files={guide:ws.FileEntry(b'# owner reference\n',0o444),target:ws.FileEntry(raw,0o640)}
+        b=ws.Snapshot(files,frozenset({target}))
+        c=Contract.from_request('Change rate to 2; keep all other bytes unchanged.',read_paths=[guide,target],edit_paths=[target])
+        spans,initial=engine.external_view(b,c.edit_paths,None,(),0,anchored=True)
+        self.assertEqual(initial,{'v0:s1'})  # IDs retain their original ordering
+        self.assertEqual((spans['v0:s1'].path,spans['v0:s2'].path),(guide,target))
+        for scoped in (False,True):
+            d=json.loads(c.canonical_json())
+            if scoped:
+                begin=raw.index(b'rate = 1')
+                d['scope']['edit_regions']=[dict(path=target,start=begin,stop=begin+8,operation='replace',mode=0o640,source_sha256=sha256(raw).hexdigest(),source_id='request')]
+            contract=Contract.from_dict(d)
+            grants=ws.enforce_regions(b,b,contract)
+            for anchored,ranged in ((True,False),(False,False),(True,True)):
+                with self.subTest(scoped=scoped,anchored=anchored,ranged=ranged):
+                    opts=dict(anchored=anchored,proposal_only=True,line_ranges=ranged)
+                    r=engine.diagnostic(b,contract,(),**opts)
+                    self.assertEqual(r['shown'],['v0:s1','v0:s2'])
+                    self.assertNotIn('unissued_spans',r)
+                    self.assertEqual(r,engine.diagnostic(b,contract,['v0:s2'],**opts))
+                    issued=engine.range_views(b,contract,b.digest,spans,{'v0:s1','v0:s2'}) if ranged else {}
+                    expected=engine.make_frame(contract,spans,{'v0:s1','v0:s2'},anchored=anchored,proposal_only=True,issued=issued,owner_regions=grants)
+                    self.assertEqual(r['messages'],expected.messages())
+                    if ranged:
+                        view,=issued.values()
+                        edits=[dict(view=view.id,first=2,last=2,new_lines=['rate = 2'])]
+                    elif anchored:
+                        edits=[anchor('v0:s2','rate = 1','rate = 2')]
+                    else:
+                        edits=[dict(span='v0:s2',replacement=raw.decode().replace('rate = 1','rate = 2'))]
+                    p=engine.diagnostic(b,contract,(),action=json.dumps({'action':'propose','edits':edits}),expected_base=r['base'],expected_contract=r['contract'],**opts)
+                    after=ws.apply_patch(b,p['diagnostic_patch'])
+                    self.assertEqual((p['status'],p['observed_checks'],p['original_written']),('unverified',0,False))
+                    self.assertEqual(after.files[target],ws.FileEntry(raw.replace(b'rate = 1',b'rate = 2'),0o640))
+                    self.assertEqual(after.files[guide],b.files[guide])
+                    self.assertEqual(ws.apply_patch(after,ws.patch(after,b)),b)
+            if scoped:
+                with self.assertRaises(ws.ScopeDenied):
+                    action(b,contract,[anchor('v0:s2','# keep header','# changed')],['v0:s2'])
+        self.assertEqual(frame(b,c,['v0:s2'])['shown'],['v0:s1','v0:s2'])
+        self.assertEqual(frame(b,c,['v0:s1'])['shown'],['v0:s1'])
+        self.assertEqual(frame(b,c,all_spans=True)['shown'],['v0:s1','v0:s2'])
+        self.assertEqual(engine.diagnostic(b,c,(),anchored=True)['shown'],['v0:s1'])
+        with self.assertRaisesRegex(anchors.AnchorError,'span_not_issued'):
+            action(b,c,[anchor('v0:s1','# owner reference','# changed')],['v0:s2'])
+        with self.assertRaisesRegex(anchors.AnchorError,'span_not_issued'):
+            action(b,c,[anchor('v0:s2','rate = 1','rate = 2')],['v0:s1'])
+        d=json.loads(c.canonical_json())
+        d['cases']=[dict(id='keep',kind='preserve',argv=['python',guide],stdout='',exit_code=0,source_id='request')]
+        self.assertEqual(frame(b,Contract.from_dict(d))['shown'],['v0:s1'])
+        # No newly selected partial or ambiguous writable target.
+        for data in (b'',b'# pad\n'*400,b'#'+b'x'*4100+b'\n'+raw):
+            with self.subTest(target_bytes=len(data)):
+                other=ws.Snapshot({**files,target:ws.FileEntry(data,0o640)},b.editable)
+                self.assertEqual(frame(other,c)['shown'],['v0:s1'])
+        extra='b-alternative.py'
+        multi=ws.Snapshot({**files,extra:ws.FileEntry(raw,0o644)},frozenset({extra,target}))
+        both=Contract.from_request(c.intent,read_paths=list(multi.files),edit_paths=[extra,target])
+        self.assertEqual(frame(multi,both)['shown'],['v0:s1'])
+        # The added default view is charged normally. Exactly at the cap
+        # both views fit; one byte over preserves the prior read-only frame.
+        short=Contract.from_request('x',read_paths=[guide,target],edit_paths=[target])
+        full=engine.make_frame(short,spans,{'v0:s1','v0:s2'},anchored=True,proposal_only=True)
+        count=65536-full.prompt_bytes+1
+        for overflow in (0,1):
+            with self.subTest(frame_cap_overflow=overflow):
+                cap=Contract.from_request('x'*(count+overflow),read_paths=[guide,target],edit_paths=[target])
+                r=frame(b,cap)
+                if not overflow:
+                    self.assertEqual(r,frame(b,cap,['v0:s2']))
+                    self.assertEqual(sum(len(m['content'].encode()) for m in r['messages']),65536)
+                else:
+                    stock=engine.make_frame(cap,spans,{'v0:s1'},anchored=True,proposal_only=True)
+                    self.assertEqual(r['messages'],stock.messages())
+                    self.assertEqual(r['shown'],['v0:s1'])
+                    self.assertEqual(r['unissued_spans'],catalog(spans,{'v0:s1'}))
+                    with self.assertRaisesRegex(model.ModelError,'input byte limit'):
+                        frame(b,cap,['v0:s2'])
+                    with self.assertRaisesRegex(anchors.AnchorError,'span_not_issued'):
+                        action(b,cap,[anchor('v0:s2','rate = 1','rate = 2')])
+        self.assertEqual(b.files,files)
+
     def test_scope_and_numbered_crlf_stay_exact(self):
         b,c=fixture(3,5,b'\r\n',True)
         spans,shown=engine.external_view(b,c.edit_paths,c.edit_paths[0],['v0:s2'],0)
