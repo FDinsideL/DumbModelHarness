@@ -1,15 +1,18 @@
 """Capability checks use only authored fixtures. No network, downloaded tests or model code."""
 import os
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from harness.contract import Case, Contract, Permission, Source
+from harness.contract import Case, Contract, EditRegion, Permission, Source
+from harness.execution import validate_profile
+from harness.function_wasi import validate_function_profile
 from harness.python_wasi import PythonWasiRunner
 from harness.verify import RunUnavailable, verify
-from harness.workspace import FileEntry, Snapshot
+from harness.workspace import FileEntry, ScopeDenied, Snapshot
 
 NAME="rows.py"
 def snap(code):
@@ -18,6 +21,67 @@ def case(args=(),stdin=""):
     return SimpleNamespace(argv=("python",NAME,*args),stdin=stdin)
 
 class WasiPreflight(unittest.TestCase):
+    def test_direct_profile_requires_exact_owner_read_and_edit_scope(self):
+        b=snap("# inert source\n")
+        intent="Change only the selected script behavior."
+        c=Contract(intent,Permission((NAME,),(NAME,)),(Source("owner","owner",intent),),(
+            Case("change","change",("python",NAME),"owner",stdin="change",stdout="new\n",exit_code=0),
+            Case("keep","preserve",("python",NAME),"owner",stdin="keep",stdout="same\n",exit_code=0)))
+        self.assertIsNone(validate_profile(b,c))
+        change,keep=c.cases
+        for cases,reason in (((change,),"2..8 cases"),
+                             ((change,replace(keep,required=False)),"both change and preservation"),
+                             ((replace(change,exit_code=None),keep),"explicit exit code"),
+                             ((replace(change,stdout=None),keep),"expected stream"),
+                             ((change,replace(keep,exit_code=256)),"ordinary status")):
+            with self.subTest(cases=cases),self.assertRaisesRegex(ValueError,reason):
+                validate_profile(b,replace(c,cases=cases))
+        # All these contracts permit evidence for the captured script, but
+        # disagree with its actual read/edit snapshot in different ways.
+        for scope in (Permission((NAME,"other.py"),(NAME,)),
+                      Permission((NAME,),()),
+                      Permission((NAME,"other.py"),("other.py",)),
+                      Permission((NAME,"other.py"),(NAME,"other.py"))):
+            with self.subTest(scope=scope),self.assertRaisesRegex(ValueError,"captured scope must match owner"):
+                validate_profile(b,replace(c,scope=scope))
+        for invalid in (Snapshot(b.files,frozenset()),
+                        Snapshot({**b.files,"other.py":FileEntry(b"# untouched",0o600)},b.editable)):
+            with self.subTest(captured=tuple(invalid.files)),self.assertRaisesRegex(ValueError,"exactly one editable captured"):
+                validate_profile(invalid,c)
+        # Explicit owner intervals still check the original pin and exact
+        # snapshot scope before any other profile checks.
+        region=EditRegion(NAME,0,1,b.files[NAME].digest,b.files[NAME].mode,"replace","owner")
+        scoped=replace(c,scope=Permission((NAME,),(NAME,),(region,)))
+        self.assertIsNone(validate_profile(b,scoped))
+        with self.assertRaisesRegex(ScopeDenied,"owner_region_stale_original_pin"):
+            validate_profile(snap("# changed inert source\n"),scoped)
+        scoped_extra=replace(scoped,scope=Permission((NAME,"other.py"),(NAME,),(region,)))
+        with self.assertRaisesRegex(ScopeDenied,"owner_region_snapshot_scope_or_mode_changed"):
+            validate_profile(b,scoped_extra)
+        self.assertEqual(b.files[NAME].data,b"# inert source\n")
+
+    def test_function_profile_keeps_its_own_scope_diagnostics(self):
+        path="pkg/rows.py"
+        b=Snapshot({path:FileEntry(b"def label(x): return x\n",0o644)},frozenset({path}))
+        intent="Change one public function result."
+        c=Contract(intent,Permission((path,),(path,)),(Source("owner","owner",intent),),(
+            Case("change","change",("python",path,"label"),"owner",stdin='{"args":[1],"kwargs":{}}',
+                 stdout='{"return":2}\n',exit_code=0,compare="ordered_json"),
+            Case("keep","preserve",("python",path,"label"),"owner",stdin='{"args":[3],"kwargs":{}}',
+                 stdout='{"return":3}\n',exit_code=0,compare="ordered_json")))
+        self.assertIsNone(validate_profile(b,c,functions=True))
+        self.assertIsNone(validate_function_profile(b,c))
+        with self.assertRaisesRegex(ValueError,"ASCII .py script at project root"):
+            validate_profile(b,c)
+        for scope in (Permission((path,"other.py"),(path,)),Permission((path,),())):
+            bad=replace(c,scope=scope)
+            for check in (lambda:validate_profile(b,bad,functions=True),lambda:validate_function_profile(b,bad)):
+                with self.subTest(scope=scope),self.assertRaisesRegex(RunUnavailable,"function profile requires exactly one selected editable Python module"):
+                    check()
+        invalid=replace(c,cases=(replace(c.cases[0],argv=("python",path,"_private")),c.cases[1]))
+        with self.assertRaisesRegex(RunUnavailable,"owner-listed public symbol"):
+            validate_profile(b,invalid,functions=True)
+
     def test_no_implicit_runtime_and_no_fallback(self):
         for d in ["relative",None]:
             with self.assertRaises(RunUnavailable):

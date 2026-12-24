@@ -13,6 +13,9 @@ def validate_profile(base, contract, *, functions=False):
         raise ValueError("python-wasi requires exactly one editable captured .py file")
     if not functions and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,90}\.py", paths[0]):
         raise ValueError("python-wasi requires one editable ASCII .py script at project root")
+    if not functions and (set(paths) != set(contract.read_paths) or
+                          base.editable != frozenset(contract.edit_paths)):
+        raise ValueError("python-wasi captured scope must match owner read and edit paths")
     if not (2 <= len(contract.cases) <= 8):
         raise ValueError("python-wasi needs 2..8 cases, including a required change and preservation case")
     required = [c for c in contract.cases if c.required]
