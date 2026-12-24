@@ -21,6 +21,11 @@ PROFILE = "direct-python-wasi"
 MAX_PRIVATE_OBSERVATIONS = 48
 
 
+def _require_identity_platform():
+    if sys.platform != "linux":
+        raise AdmissionError("native_identity_platform_unsupported: requires Linux; native execution held")
+
+
 def expected_environment():
     """Predict the exact qualified direct runner identity without a guest.
 
@@ -28,6 +33,7 @@ def expected_environment():
     owner's chosen runtime directory. Live startup independently verifies the
     pinned runtime archive bytes and must report this exact identity.
     """
+    _require_identity_platform()
     from . import python_wasi as host
     from . import _python_wasi_worker as worker
     if Path(worker.__file__).resolve() != host.WORKER.resolve():
