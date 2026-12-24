@@ -158,10 +158,15 @@ def localize(snapshot,contract,witness,*,visible_paths=None):
     if path not in allowed or not _module(path):
         return None
     paths = {}
-    for p in sorted(all_allowed):
-        m = _module(p)
-        if m:
-            paths[m] = None if m in paths else p
+    # The exact single-module function scope is loaded as _wasi_subject, not
+    # its filename. Keep other advisory scopes and package resolution as before.
+    if not (contract.read_paths == contract.edit_paths == (path,)
+            and set(snapshot.files) == {path}
+            and snapshot.editable == frozenset({path})):
+        for p in sorted(all_allowed):
+            m = _module(p)
+            if m:
+                paths[m] = None if m in paths else p
     # src/pkg/*.py is importable as pkg.* in the trusted package profile, not
     # src.pkg.*. Derive this alias from the exact declared package layout only.
     if len(all_allowed) > 1:

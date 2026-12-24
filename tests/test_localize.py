@@ -54,6 +54,39 @@ class LocalizeTests(TestCase):
         h=loc.localize(s,c,fail())
         self.assertTrue(h["widen"]);self.assertEqual(keys(h),[(MAIN,"clean")])
 
+        # A direct subject uses a synthetic module name, not the file's stem.
+        for path,prefix,call,decoy in (
+                ("math.py","import math","math.floor(1.5)","floor"),
+                ("math.py","import math as m","m.floor(1.5)","floor"),
+                ("math.py","from math import floor as f","f(1.5)","floor"),
+                ("re.py","import re","re.sub('a','b',x)","sub")):
+            with self.subTest(path=path,prefix=prefix):
+                src=prefix+"\ndef clean(x): return "+call+"\ndef "+decoy+"(x): return x\n"
+                s,c=setup({path:src},entry=path,editable=(path,),preserves=[(path,decoy)])
+                h=loc.localize(s,c,fail())
+                self.assertEqual(keys(h),[(path,"clean")])
+                self.assertEqual(h["preserve_case_ids"],[])
+                self.assertTrue(h["widen"])
+
+        # Non-direct advisory shapes keep their prior path-based hints. These
+        # are not admitted direct function executions.
+        path="math.py"
+        src={path:"import math\ndef clean(x): return math.floor(1.5)\ndef floor(x): return x\n"}
+        full,c=setup(src,entry=path,editable=(path,),preserves=[(path,"floor")])
+        frozen,read_only=setup(src,entry=path,editable=(),preserves=[(path,"floor")])
+        extra=ws.Snapshot({**full.files,"other.py":ws.FileEntry(b"def unrelated(x): return x\n",0o644)},full.editable)
+        for shape,s,scope,writable in (
+                ("read-only",frozen,read_only,False),
+                ("contract-read-only",full,read_only,False),
+                ("snapshot-read-only",frozen,c,False),
+                ("extra-snapshot-file",extra,c,True)):
+            with self.subTest(shape=shape):
+                h=loc.localize(s,scope,fail())
+                self.assertEqual(keys(h),[(path,"clean"),(path,"floor")])
+                self.assertEqual(h["preserve_case_ids"],["guard0"])
+                self.assertEqual([r["writable"] for r in h["locations"]],[writable,writable])
+                self.assertFalse(h["widen"])
+
     def test_unknown_authority_or_ambiguous_entry_do_not_invent_a_location(self):
         s,c=setup({MAIN:"def clean(x): return x\n"})
         for w in (fail(id="forged"),fail(verdict="UNKNOWN"),fail(kind="preserve"),None):
@@ -104,6 +137,22 @@ class LocalizeTests(TestCase):
         self.assertEqual(keys(h),[(MAIN,"clean"),(MAIN,"a"),(MAIN,"b")])
         self.assertTrue(h["widen"])
         self.assertLessEqual(len(json.dumps(h,ensure_ascii=True,separators=(",",":")).encode()),2048)
+
+        # Genuine same-module calls still resolve; unresolved imports at either
+        # hop keep the hint incomplete and do not select a same-named decoy.
+        for path,src,lead,guards,widen in (
+                ("math.py","def clean(x): return floor(x)\ndef floor(x): return x\n","floor",["guard0"],False),
+                ("math.py","import math\ndef clean(x): return helper(x)\ndef helper(x): return math.floor(1.5)\ndef floor(x): return x\n",
+                 "helper",["guard1"],True),
+                ("math.py","import math\ndef clean(x): return floor(x) + math.floor(1.5)\ndef floor(x): return x\n","floor",["guard0"],True),
+                ("other.py","import math\ndef clean(x): return math.floor(1.5)\ndef floor(x): return x\n",None,[],True)):
+            with self.subTest(path=path,src=src):
+                guards_to_check=[(path,"floor")]+([(path,"helper")] if lead=="helper" else [])
+                s,c=setup({path:src},entry=path,editable=(path,),preserves=guards_to_check)
+                h=loc.localize(s,c,fail())
+                self.assertEqual(keys(h),[(path,"clean")]+([(path,lead)] if lead else []))
+                self.assertEqual(h["preserve_case_ids"],guards)
+                self.assertEqual(h["widen"],widen)
 
     def test_relevance_selects_exact_lines_not_like_named_decoys(self):
         irrelevant="".join(f"def decoy_{i}(x):\n    return x + {i}\n\n" for i in range(50))
