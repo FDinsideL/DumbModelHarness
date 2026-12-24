@@ -105,6 +105,31 @@ class StructuredFrame(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "byte limit"):
             make_frame(*args, byte_limit=exact_bytes-1)
 
+        # A registry with all shapes used has the exact original framing.
+        # Leave a nested inline field with the same name as an unused shape.
+        rules = [target(1, ["flag"], shape="flag", old=False),
+                 target(2, ["metadata"], shape="meta")]
+        shapes = {"flag": "boolean", "meta": {"object": {
+            "spare": {"object": {"label": {"const": "값"}}}, "active": "boolean"}}}
+        intent, owners, cases = "Use the exact policy", {"o": "Owner evidence"}, [{"expect": False}]
+        all_used = make_frame(intent, owners, cases, rules, shapes)
+        expected_catalog = [rules[1], {k: v for k, v in rules[0].items() if k != "old"}]
+        self.assertEqual(all_used[1]["content"], "\n".join(map(enc, [
+            {"intent": intent, "owners": owners, "cases": cases}, {"shapes": shapes},
+            {"targets": expected_catalog}, {"old_by_id": {"r1": False}}])))
+        self.assertEqual(inspect_frame(all_used), ({"intent": intent, "owners": owners, "cases": cases},
+                                                  shapes, {r["id"]: r for r in rules}))
+        registry = {**shapes, "spare": {"const": "한"*23000}, "unused": "null"}
+        prior = copy.deepcopy((rules, registry, owners, cases))
+        exact = sum(len(m["content"].encode()) for m in all_used)
+        self.assertEqual(make_frame(intent, owners, cases, rules, registry), all_used)
+        self.assertEqual(make_frame(intent, owners, cases, rules, registry, byte_limit=exact), all_used)
+        with self.assertRaisesRegex(ValueError, "byte limit"):
+            make_frame(intent, owners, cases, rules, registry, byte_limit=exact-1)
+        with self.assertRaisesRegex(ValueError, "byte limit"):
+            make_frame(intent, owners, cases, rules+[target(3, ["large"], shape="spare")], registry)
+        self.assertEqual((rules, registry, owners, cases), prior)
+
     def test_malformed_or_ambiguous_rules_fail(self):
         good = target(1, ["a"])
         for rules in ([good, good], [dict(good, op="replace")], [dict(good, old=None)],

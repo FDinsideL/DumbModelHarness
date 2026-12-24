@@ -95,8 +95,10 @@ def make_frame(intent: str, owners: dict, cases: list, rules: list[dict],
         raise ValueError("unknown target shape")
     # Stable parts precede the changing old values so a provider can reuse an
     # exact prefix if supported. Every request nevertheless sends the whole view.
+    used_shapes = {r["shape"] for r in rules}
     lines = [_encode({"intent": intent, "owners": owners, "cases": cases}),
-             _encode({"shapes": shapes}), _encode({"targets": catalog})]
+             _encode({"shapes": {name: shapes[name] for name in shapes if name in used_shapes}}),
+             _encode({"targets": catalog})]
     if old:
         lines.append(_encode({"old_by_id": old}))
     content = "\n".join(lines)
