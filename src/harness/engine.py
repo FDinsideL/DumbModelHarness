@@ -712,7 +712,7 @@ def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=
         row = next((r for r in failed if r["kind"] == "preserve"), None)
         feedback = None
         evidence = _obligation_signal(compact(row or info.get("first_difference")),info) or {"status":"required check failed"}
-        fingerprint = json.dumps([evidence.get(k) for k in ("id","reason","expected","actual")],default=str)
+        fingerprint = json.dumps(evidence, sort_keys=True, separators=(",", ":"), allow_nan=False)
         passed = {row["id"] for row in info.get("cases",[]) if row["verdict"]=="PASS" and row["required"]}
         if passed - previous_passes:
             witnesses.clear()
@@ -723,6 +723,9 @@ def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=
         current, version, shown = candidate, version+1, set()
         if witnesses[fingerprint] >= 2:
             widened = True
-            next_spans = _spans(current,contract.edit_paths,version,first)
-            shown.update(list(next_spans)[:2])
+            next_spans = list(_spans(current,contract.edit_paths,version,first))[:2]
+            shown.update(next_spans[:1])
+            if len(next_spans) == 2 and reads < limits.reads:
+                shown.add(next_spans[1])
+                reads += 1
     return finish("no_verified_patch","time_budget" if time.monotonic() >= work_deadline else "budget_exhausted",last_witness=evidence)
