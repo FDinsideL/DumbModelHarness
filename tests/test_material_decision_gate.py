@@ -88,6 +88,51 @@ class DecisionTests(unittest.TestCase):
     def test_nonmaterial_ordinary_legacy_does_not_pause(self):
         r=ready(contract()).revise(open_items=[OpenItem('later','Optional wording?',('request',),material=False)])
         self.assertIsNone(r.next_question());self.assertEqual(engine.diagnostic(tree(r),r,[],all_spans=True)['reason'],'diagnostic_frame')
+        b=tree(r)
+        spec=json.loads(r.canonical_json())
+        spec['scope']['edit_regions']=[dict(path=OLD,start=RAW.index(b'1'),stop=RAW.index(b'1')+1,
+                                           source_sha256=b.files[OLD].digest,mode=0o644,operation='replace',source_id='request')]
+        r=Contract.from_dict(spec)
+        resolved=r.revise(open_items=[])
+        for packet,paths in ((diff_packet,[OLD]),(range_packet,[[OLD,1,1]])):
+            with self.subTest(packet=packet.__name__):
+                prior=packet.render(b,b,resolved,paths)
+                f=packet.render(b,b,r,paths)
+                self.assertNotEqual(f['frame_digest'],prior['frame_digest'])
+                self.assertEqual(f['prompt_bytes'],prior['prompt_bytes'])
+                self.assertNotIn('Optional wording?',f['messages'][1]['content'])
+                self.assertNotIn('guess extra four',f['messages'][1]['content'])
+                if packet is diff_packet:
+                    legal=diff(b,b'retries = 2\n').encode()
+                    outside=diff(b,b'attempts = 2\n').encode()
+                    self.assertEqual(f['messages'],prior['messages'])
+                else:
+                    def proposal(row):
+                        return wire({'action':'propose','edits':[{'view':f['view_ids'][0],
+                                     'first':1,'last':1,'new_lines':[row]}]}).decode()
+                    legal=proposal('retries = 2')
+                    outside=proposal('attempts = 2')
+                    self.assertNotEqual(f['view_ids'],prior['view_ids'])
+                out=packet.submit(b,b,r,paths,f['frame_digest'],legal)
+                changed=w.apply_patch(b,out['diagnostic_patch'])
+                self.assertEqual(changed.files[OLD],w.FileEntry(b'retries = 2\n',0o644))
+                self.assertEqual(w.apply_patch(changed,w.patch(changed,b)),b)
+                with self.assertRaises(w.ScopeDenied):
+                    packet.submit(b,b,r,paths,f['frame_digest'],outside)
+                with self.assertRaisesRegex(ValueError,'stale or mismatched'):
+                    packet.submit(b,b,r,paths,prior['frame_digest'],legal)
+                mixed=r.revise(open_items=[*r.open_items,MATERIAL])
+                missing=r.revise(change_obligations=['request'],cases=[])
+                measured=r.revise(change_obligations=['request'])
+                self.assertEqual(mixed.next_question(),contract().next_question())
+                self.assertIsNotNone(missing.next_question());self.assertIsNone(measured.next_question())
+                for pending,reason in ((mixed,'resolve owner decisions'),(missing,'resolve owner decisions'),
+                                       (measured,'material changes need a measured frame')):
+                    with self.assertRaisesRegex(ValueError,reason):
+                        packet.render(b,b,pending,paths)
+                    with self.assertRaisesRegex(ValueError,reason):
+                        packet.submit(b,b,pending,paths,f['frame_digest'],legal)
+        self.assertEqual(b.files[OLD],w.FileEntry(RAW,0o644))
     def cli(self,cmd,input=None):
         q=subprocess.run([sys.executable,'-B','-m','harness',*cmd],cwd=ROOT,env={**os.environ,'PYTHONPATH':str(ROOT/'src')},input=input,capture_output=True,timeout=10)
         self.assertEqual(q.stderr,b'');return q.returncode,json.loads(q.stdout)
@@ -123,8 +168,11 @@ class DecisionTests(unittest.TestCase):
             # Only static read/inspection; no project command launched.
             rc,q=self.cli(paths('find')+['--literal','retries']);self.assertEqual(rc,0);self.assertIn('retries',q['context'])
             rc,q=self.cli(paths('inspect')+['--patch',str(prior)]);self.assertEqual(rc,0);self.assertEqual(q['reason'],'patch_applies_in_memory_only')
-            con.write_text(r.canonical_json())
-            for cmd,args in [('frame',[]),('frame',['--window',OLD,'1','1']),('diff-frame',['--file',OLD])]:
-                rc,q=self.cli(paths(cmd)+args);self.assertEqual(rc,0);self.assertIn('messages',q)
+            for approved in (r,r.revise(open_items=[OpenItem('later','Optional wording?',('request',),material=False)])):
+                con.write_text(approved.canonical_json())
+                for cmd,args in [('frame',[]),('frame',['--window',OLD,'1','1']),('diff-frame',['--file',OLD])]:
+                    rc,q=self.cli(paths(cmd)+args);self.assertEqual(rc,0);self.assertIn('messages',q)
+                    self.assertEqual(q['contract'],approved.digest);self.assertEqual(q['observed_checks'],0)
+                    self.assertNotIn('Optional wording?',q['messages'][1]['content'])
             self.assertEqual(source.read_bytes(),RAW)
 if __name__=='__main__':unittest.main()

@@ -40,7 +40,7 @@ def _need(ok,why):
 
 def _scope(base,current,contract):
     _need(type(base) is ws.Snapshot and type(current) is ws.Snapshot and type(contract) is Contract,'invalid trusted inputs')
-    _need(not contract.open_items and contract.next_question() is None,'resolve owner decisions before emitting a range frame')
+    _need(contract.next_question() is None,'resolve owner decisions before emitting a range frame')
     _need(not contract.change_obligations,'material changes need a measured frame; use the measured run interface')
     _need(set(base.files)==set(current.files)==set(contract.read_paths)
           and base.editable==current.editable==frozenset(contract.edit_paths),'contract source grant differs')

@@ -13,7 +13,7 @@ def _need(b,s):
 def render(base,current,contract,paths):
     from . import unified,workspace
     owner_regions=workspace.enforce_regions(base,current,contract)
-    _need(not contract.open_items and contract.next_question() is None,'resolve owner decisions before emitting a diff frame')
+    _need(contract.next_question() is None,'resolve owner decisions before emitting a diff frame')
     _need(not contract.change_obligations,'material changes need a measured frame; use the measured run interface')
     _need(set(current.files)==set(base.files)==set(contract.read_paths) and current.editable==base.editable==frozenset(contract.edit_paths),'contract source grant differs')
     _need(type(paths) in (tuple,list) and 1<=len(paths)<=MAX_PATHS and len(set(paths))==len(paths) and all(type(p) is str and p in current.editable for p in paths),'distinct fully authorized writable paths required')
