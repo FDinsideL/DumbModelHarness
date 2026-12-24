@@ -54,8 +54,11 @@ def issue(tree,contract,base_digest,path,start,stop):
     vid="r:"+sha256(json.dumps(identity,ensure_ascii=True,separators=(",",":")).encode()).hexdigest()[:24]
     return View(vid,path,start,stop,raw)
 
-def render_view(view):
-    rows=[f"[{view.id} {view.path} relative lines; N| is display only]"]
+def render_view(view, *, include_path=True):
+    # Omit the path only when the caller emits the exact same path in its
+    # adjacent source label. Keep the bracketed view ID and numbering cue.
+    label=f"{view.id} {view.path}" if include_path else view.id
+    rows=[f"[{label} relative lines; N| is display only]"]
     for i,(a,b,_,_) in enumerate(_lines(view.data),1):
         rows.append(f"{i}|"+view.data[a:b].decode("utf-8"))
     return "\n".join(rows)

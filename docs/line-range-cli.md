@@ -2,7 +2,7 @@
 
 > **Native WASI security hold.** Native measured runs and repair frames are temporarily disabled. Static numbered framing/proposals remain available; the measured workflow below is historical. Do not execute the old runtime or bypass the hold. Do not fall back to unsandboxed host execution. [Runtime hold and requalification](python-wasi.md).
 
-Use `frame --line-ranges` and `propose --line-ranges` with the same repository, owner contract, disclosure flags, and frame digests. Eligible shown writable spans are rendered as `[r:… path relative lines; N| is display only]` followed by numbered rows. The first number is **1 in that view**, not necessarily the first line in the file. The unchanged ordinary anchored edit is still available. Read-only text, read/search results, and unshown spans are not line edit grants.
+Use `frame --line-ranges` and `propose --line-ranges` with the same repository, owner contract, disclosure flags, and frame digests. Eligible shown writable spans have a source label with the path, byte interval, `span=…` and `view=r:…`, immediately followed by `[r:… relative lines; N| is display only]` and numbered rows. The adjacent path is not repeated; both IDs and row contents are unchanged. The first number is **1 in that view**, not necessarily the first line in the file. The unchanged ordinary anchored edit is still available. Read-only text, read/search results, and unshown spans are not line edit grants.
 
 For example, if the host-issued view shows row 4 you want to replace, the JSON action is:
 ```json

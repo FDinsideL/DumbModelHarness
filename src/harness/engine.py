@@ -391,7 +391,7 @@ def make_frame(contract, spans, shown, evidence=None, *, anchored=False, proposa
                 begin=1+sum(1 for _ in le._lines(full.old[:s.start]))
                 end=begin+sum(1 for _ in le._lines(v.data))-1
                 name+=f"; complete-file rows {begin}..{end} respectively"
-            display[key]=name+f"; span={key} view={v.id}\n"+le.render_view(v)
+            display[key]=name+f"; span={key} view={v.id}\n"+le.render_view(v,include_path=False)
             continue
         if proposal_only and key not in shown:
             continue

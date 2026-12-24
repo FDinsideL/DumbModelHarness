@@ -52,7 +52,8 @@ class RangeCLI(unittest.TestCase):
         view,=f['line_view_ids']
         user=f['messages'][1]['content']
         span='v0:s2'
-        self.assertIn(f'; span={span} view={view}\n[{view} schedule.py relative lines;',user)
+        self.assertIn(f'schedule.py bytes 0:{len(raw)}; editable; EOF; span={span} view={view}\n[{view} relative lines; N| is display only]',user)
+        self.assertNotIn(f'[{view} schedule.py relative lines;',user)
         self.assertEqual(user.count('span='),1)
         self.assertEqual(user.count('view='),1)
         self.assertNotIn('span=',self.cli('frame','--all')['messages'][1]['content'])
