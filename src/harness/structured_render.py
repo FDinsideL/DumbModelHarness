@@ -17,7 +17,16 @@ _BARE = re.compile(r'[A-Za-z0-9_-]+\Z')
 _WS = re.compile(r'[ \t\r\n]*')
 _HEADER = re.compile(r'[ \t]*\[([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)\][ \t]*(?:#.*)?\Z')
 _ASSIGN = re.compile(r'[ \t]*([A-Za-z0-9_-]+)[ \t]*=[ \t]*')
-_SCALAR = re.compile(r'''"(?:[^"\\]|\\.)*"|'[^']*'|true|false|[+-]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?''')
+# Numeric tokens are ASCII and cannot contain whitespace or comments.
+_NUM_TOKEN = re.compile(r'[0-9+-][^ \t#]*')
+_MAX_TOML_NUM_TOKEN = 1235
+_DIGITS = r'[0-9](?:[0-9]|_[0-9])*'
+_SCALAR = re.compile(
+    r'''"(?:[^"\\]|\\.)*"|'[^']*'|true|false|'''
+    r'0x[0-9A-Fa-f](?:[0-9A-Fa-f]|_[0-9A-Fa-f])*|'
+    r'0o[0-7](?:[0-7]|_[0-7])*|'
+    r'0b[01](?:[01]|_[01])*|'
+    rf'[+-]?(?:0|[1-9](?:[0-9]|_[0-9])*)(?:\.{_DIGITS})?(?:[eE][+-]?{_DIGITS})?')
 _TAIL = re.compile(r'[ \t]*(?:#.*)?\Z')
 
 
@@ -146,9 +155,14 @@ def _toml(s):
             continue
         m=_ASSIGN.match(body)
         if not m: _fail('unsupported TOML table, key or assignment')
+        # Bound the numeric scan before the digit/underscore grammar runs.
+        # Radix alternatives precede decimal; the complete tail must still match.
+        token=_NUM_TOKEN.match(body,m.end())
+        if token and token.end()-token.start()>_MAX_TOML_NUM_TOKEN:
+            _fail('TOML numeric token limit exceeded')
         val=_SCALAR.match(body,m.end())
         if not val or not _TAIL.fullmatch(body,val.end()): _fail('only simple single-line TOML scalars are supported')
-        if body[val.start():val.start()+1] not in ('"', "'") and val.end()-val.start()>1235:
+        if body[val.start():val.start()+1] not in ('"', "'") and val.end()-val.start()>_MAX_TOML_NUM_TOKEN:
             _fail('TOML numeric token limit exceeded')
         p=current+(m[1],)
         if len(p)>MAX_DEPTH or p in spans: _fail('duplicate or over-deep assignment')

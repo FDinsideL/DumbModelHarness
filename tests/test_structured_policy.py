@@ -274,6 +274,24 @@ class StructuredPolicyTests(unittest.TestCase):
                 with self.subTest(inspect=label),self.assertRaises(ValueError):
                     run("inspect",{**bound_b,"patch":patch})
 
+        with self.subTest(toml_numeric="untouched sibling and selected radix literal"):
+            raw=('# 설정\r\n[prefs]\r\n').encode()+(
+                b'quota = 0xCA_FE # old\r\n'
+                b'keep = 0xCA_FE # same spelling\r\n'
+                b'count = +1_000\r\n'
+                b'ratio = 1_2.3_4e-0_2\r\n'
+                b'mask = 0b10_01\r\n'
+                b'perm = 0o7_5_5\r\n'
+                b'active = false # switch\r\n')
+            b=base("toml")
+            b["files"]["prefs.toml"]={"base64":base64.b64encode(raw).decode(),"mode":0o640}
+            changed=raw.replace(b'active = false',b'active = true')
+            self.assert_toml_replay(b,action(True)["edits"],changed)
+            b["policy"]["shapes"]["number"]="integer"
+            b["policy"]["rules"].append(dict(file="prefs.toml",path=["prefs","quota"],op="replace",shape="number"))
+            edits=[{"id":"r1","value":True},{"id":"r2","value":42}]
+            self.assert_toml_replay(b,edits,changed.replace(b'quota = 0xCA_FE',b'quota = 42'))
+
     def test_infeasible_toml_contract_refused_before_model_frame(self):
         b=base("toml");b["files"]["prefs.toml"]["base64"]=base64.b64encode(b"[a.b]\nx=1\n").decode()
         r=b["policy"]["rules"][0];r.update(op="add")
