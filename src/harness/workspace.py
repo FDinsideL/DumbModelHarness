@@ -322,16 +322,23 @@ def capture(root, read_paths: Iterable[str], edit_paths: Iterable[str] = ()) -> 
 
 
 def drift(root, base: Snapshot) -> tuple[str, ...]:
-    """Report changed or now-unreadable captured paths, not unrelated live paths."""
-    changed = []
-    for name, entry in sorted(base.files.items()):
-        try:
-            current = capture(root, [name]).files[name]
-        except WorkspaceError:
-            current = None
-        if current != entry:
-            changed.append(name)
-    return tuple(changed)
+    """Report changed or unconfirmed captured paths, never unrelated live paths."""
+    try:
+        current = capture(root, base.files, base.editable)
+    except WorkspaceError:
+        # A failed complete double-read cannot establish a clean scope.
+        # Individual captures are only for more precise drift diagnostics.
+        changed = []
+        for name, entry in sorted(base.files.items()):
+            try:
+                item = capture(root, [name]).files[name]
+            except WorkspaceError:
+                item = None
+            if item != entry:
+                changed.append(name)
+        return tuple(changed) or tuple(sorted(base.files))
+    return tuple(name for name, entry in sorted(base.files.items())
+                 if current.files[name] != entry)
 
 
 def _text(data: bytes) -> str:
