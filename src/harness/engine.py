@@ -395,7 +395,7 @@ def make_frame(contract, spans, shown, evidence=None, *, anchored=False, proposa
             continue
         if proposal_only and key not in shown:
             continue
-        display[key] = name + ("\n"+s.old.decode() if key in shown else "; request read to see this span")
+        display[key] = name + ("\n"+s.old.decode() if key in shown else "; read to see")
     if emitted != set(issued or {}):raise ValueError("unrendered range view")
     # Carry owner decisions verbatim; no generated summary is an oracle.
     owner_sources = {s.id:s.text for s in contract.sources if s.origin == "owner" and s.text != contract.intent}
