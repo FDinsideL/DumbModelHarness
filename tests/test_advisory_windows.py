@@ -77,6 +77,47 @@ class Advice(unittest.TestCase):
         self.assertEqual(data['matching_lines'],20);self.assertEqual(data['represented_matches'],6)
         self.assertEqual(len(data['windows']),1);self.assertTrue(data['truncated'])
 
+        # Adjacent long logical rows are valid separate windows. A cap split
+        # must also leave context with a hit, not create an orphan window.
+        def row(prefix,size,sep=b'\n'):
+            return prefix+b'x'*(size-len(prefix)-len(sep))+sep
+        first,second=row(b'needle first ',4217,b'\r\n'),row(b'needle second ',4301)
+        left,right,tail=row(b'needle left ',3900),row(b'needle right ',4000),row(b'context tail ',800)
+        cases=[
+            ('adjacent',[first,second],0,4096,[(1,1,[1]),(2,2,[2])],False),
+            ('context partition',[left,right,tail],1,4096,[(1,1,[1]),(2,3,[2])],False),
+            ('compact',[row(b'needle left ',1600),row(b'needle right ',1600),tail],1,4096,[(1,3,[1,2])],False),
+            ('no context orphan',[row(b'needle full ',8192),tail],1,4096,[(1,1,[1])],True),
+            ('metadata cap',[first,second],0,800,[(1,1,[1])],False),
+            ('aggregate cap',[row(b'needle '+str(i).encode(),7000) for i in range(5)],0,4096,
+             [(i,i,[i]) for i in range(1,5)],False),
+        ]
+        for name,parts,radius,allowance,expected,context_cut in cases:
+            with self.subTest(name=name):
+                raw=b''.join(parts);s,c=fixture({'a.txt':raw})
+                data,n=suggest_windows(s,c,'needle',radius=radius,remaining=allowance)
+                self.assertEqual([(w['first'],w['last'],w['hit_rows']) for w in data['windows']],expected)
+                matching=sum(b'needle' in part for part in parts)
+                shown=sum(len(hits) for _,_,hits in expected)
+                self.assertEqual((data['matching_lines'],data['represented_matches'],data['oversize_hits']),
+                                 (matching,shown,0))
+                self.assertEqual((data['context_truncated'],data['truncated']),(context_cut,context_cut or shown<matching))
+                self.assertEqual(n,len(compact(data)));self.assertLessEqual(n,allowance)
+                source=0
+                for w,(lo,hi,_) in zip(data['windows'],expected,strict=True):
+                    a,z=sum(map(len,parts[:lo-1])),sum(map(len,parts[:hi]))
+                    self.assertEqual((w['start'],w['stop'],w['bytes'],w['sha256'],w['file_sha256'],w['mode'],w['writable']),
+                                     (a,z,z-a,sha(raw[a:z]),sha(raw),0o640,True))
+                    self.assertLessEqual(z-a,8192);source+=z-a
+                self.assertEqual(data['suggested_source_bytes'],source);self.assertLessEqual(source,32768)
+                self.assertNotIn(b'needle',compact(data))
+                # The suggested disjoint physical windows are legal inputs to
+                # the existing static range renderer, without edit or execution.
+                packet=range_packet.render(s,s,c,[('a.txt',lo,hi) for lo,hi,_ in expected])
+                self.assertEqual(packet['source_bytes'],source)
+                self.assertEqual(len(packet['view_ids']),len(expected))
+                self.assertEqual(s.files['a.txt'].data,raw)
+
     def test_scope_readonly_owner_gate_and_unsupported(self):
         s,c=fixture({'a.txt':b'needle\n','guard.txt':b'needle\n'})
         data,_=suggest_windows(s,c,'needle',path='guard.txt')
