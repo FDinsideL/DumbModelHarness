@@ -17,7 +17,7 @@ These were the formerly pinned distributions. Do not download, install, extract,
 
 Pinned bytes establish artifact identity, not an independent source build, software audit or update policy. Check upstream vulnerabilities/licences before operational adoption. [Wasmtime's security model](https://docs.wasmtime.dev/security.html) describes the underlying boundary.
 
-A patched replacement requires a distinct review and qualification before native execution can be enabled.
+A patched replacement requires a distinct review and qualification before native execution can be enabled. A [source-only offline quarantine assembly](wasi-quarantine.md) can reconstruct the exact reviewed historical composite without installing it; this public pin is still held.
 
 ## Historical supported profile (disabled)
 

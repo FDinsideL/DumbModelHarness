@@ -70,5 +70,6 @@ test_unified
 test_unified_loop.UnifiedLoop
 test_verify
 test_wasi_execution_hold
+test_wasi_quarantine_builder
 test_wasi_function.FunctionStatic
 test_workspace
