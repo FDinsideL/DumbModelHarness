@@ -98,6 +98,12 @@ def request(kind, raw):
         else:
             result = engine.diagnostic(base,contract,reads)
     elif kind=="inspect":
+        # Legacy inspection permits absent pins, but an explicit revision
+        # assertion must match independently before replaying any patch.
+        if "base_digest" in data and data["base_digest"] != base.digest:
+            raise ValueError("stale or malformed base_digest")
+        if "contract_digest" in data and data["contract_digest"] != contract.digest:
+            raise ValueError("stale or malformed contract_digest")
         if type(data.get("patch")) is not str:
             raise ValueError("inspect requires a patch string")
         draft = workspace.apply_patch(base,data["patch"])
