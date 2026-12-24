@@ -345,6 +345,41 @@ class NativeSparseRangeTests(unittest.TestCase):
             os.chmod(p,0o644);p.write_bytes(self.contents['guard.py']);os.chmod(p,0o444)
         self.unchanged()
 
+    def test_scope_drift_while_later_path_is_read_withholds_diagnostic_patch(self):
+        rc, frame = self.frame()
+        self.assertEqual(rc, 0)
+        original_drift, original_read = w.drift, w._read_at
+        owner_edit = self.contents["alpha.py"].replace(b"# OMITTED-SENTINEL", b"# OWNER-EDIT")
+        triggered = False
+        untracked = self.repo / "untracked.txt"
+        untracked.write_bytes(b"unrelated owner state")
+
+        def user_edits_earlier_file(fd, name, mount):
+            nonlocal triggered
+            if name == "beta.py" and not triggered:
+                triggered = True
+                (self.repo / "alpha.py").write_bytes(owner_edit)
+            return original_read(fd, name, mount)
+
+        def drift_with_owner_edit(root, base):
+            with patch.object(w, "_read_at", user_edits_earlier_file):
+                return original_drift(root, base)
+
+        result_dir = self.root / "result"
+        with patch.object(w, "drift", drift_with_owner_edit):
+            rc, report = self.propose(frame, self.legal(frame), extra=("--out", str(result_dir)))
+        self.assertTrue(triggered)
+        self.deny(rc, report)
+        self.assertEqual(report["reason"], "source_changed_since_capture")
+        self.assertEqual(report["source_drift"], ["alpha.py"])
+        self.assertEqual({f.name for f in result_dir.iterdir()}, {"report.json"})
+        self.assertEqual(json.loads((result_dir / "report.json").read_bytes()), report)
+        for path in self.paths:
+            self.assertEqual((self.repo / path).read_bytes(),
+                             owner_edit if path == "alpha.py" else self.contents[path])
+            self.assertEqual(stat.S_IMODE((self.repo / path).stat().st_mode), self.modes[path])
+        self.assertEqual(untracked.read_bytes(), b"unrelated owner state")
+
 
 if __name__=='__main__':
     unittest.main()

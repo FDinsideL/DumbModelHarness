@@ -81,6 +81,34 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(w.drift(self.root, self.base), ("app.py",))
         self.assertEqual((self.root / "app.py").read_bytes(), b"aaa")
 
+
+    def test_drift_unstable_scope_with_recaptured_original_refuses_clean_result(self):
+        path = self.root / "app.py"
+        original = path.read_bytes()
+        real_read = w._read_at
+        note_reads = 0
+        def changing(fd, name, mount):
+            nonlocal note_reads
+            if name == "notes.txt":
+                note_reads += 1
+                if note_reads == 1:
+                    path.write_bytes(b"# temporary owner edit\n")
+                if note_reads == 2:
+                    path.write_bytes(original)
+            return real_read(fd, name, mount)
+        with mock_patch.object(w, "_read_at", changing):
+            # The coherent double-read is unstable, even though individual
+            # follow-up reads may see the restored original bytes.
+            self.assertEqual(w.drift(self.root, self.base), ("app.py", "notes.txt"))
+        self.assertEqual(w.capture(self.root, self.base.files, self.base.editable), self.base)
+
+    def test_drift_reports_unreadable_scope_path_without_unrelated_paths(self):
+        (self.root / "notes.txt").unlink()
+        (self.root / "untracked.txt").write_bytes(b"unrelated owner file")
+        self.assertEqual(w.drift(self.root, self.base), ("notes.txt",))
+        self.assertEqual((self.root / "untracked.txt").read_bytes(), b"unrelated owner file")
+        self.assertEqual((self.root / "app.py").read_bytes(), self.base.files["app.py"].data)
+
     def test_file_types_and_secret_paths(self):
         (self.root / "dir").mkdir()
         (self.root / "dirlink").symlink_to(self.root / "dir", target_is_directory=True)

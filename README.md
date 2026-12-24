@@ -36,7 +36,7 @@ For a local editable installation of the harness itself (not the target project)
 
 1. **Intent and authorization.** An owner supplies the desired behavior, protected behavior, exact allowed files/regions and, when necessary, a material choice. The model cannot grant itself permission.
 2. **Bounded evidence and edits.** A frame includes scoped current source. Anchors, line views and qualified diff inputs bind edits to exact current bytes. Ambiguous, stale, unauthorized and incomplete actions are refused. Numeric diff headers can be corrected only when existing text matches uniquely; code content is not guessed.
-3. **Preserve the baseline.** A patch is built and applied to a separate in-memory snapshot; exact reverse replay is checked where specified. The target checkout is never rewritten by this CLI.
+3. **Preserve the baseline.** A patch is built and applied to a separate in-memory snapshot; exact reverse replay is checked where specified. The target checkout is never rewritten by this CLI. Final drift detection re-reads the full declared scope twice and refuses an unstable or unconfirmed capture. This is not an atomic filesystem snapshot, so recheck the original before applying a proposed diff separately.
 4. **Verify independently (execution held).** The intended verifier compares explicit changed and preserved cases, and refuses unknown, inconsistent or failed observations. It distinguishes a diagnostic proposal from a verified deliverable. The runtime-backed verification profiles are currently disabled.
 
 A passing static policy is not a behavioral test. A passing future behavioral check would cover only its approved finite inputs and observable facets; it cannot establish arbitrary regression freedom or a complete user intent.
