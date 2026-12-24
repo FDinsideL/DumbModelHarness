@@ -118,6 +118,33 @@ def resolve(raw, *, choose=None, review=None, owner_example=None, approved_polic
     result={'status':'needs_decision','owner_ready':False,'observed_checks':0,'original_written':False,
             'request':spec['request'],'assumptions_not_requirements':notes,'question':draft.next_question(),
             'input':w['input'],'options':options,'review_digest':rd,'source_origin':'caller_supplied_bytes'}
+    def project_ready(choice,source):
+        # This is a size/feasibility projection, not an approval. Only the
+        # actually authorized path below may return its frame and bundle.
+        o,policy,scope,sg,pd=plans[choice]
+        selected={'input':w['input'],'expected':o['expected']}
+        # Expose the selected card as a drafted interpretation, not an invented
+        # verbatim owner quote. Approval of scope is not a behavioral test result.
+        card=Source('selected-card','model',canon({'id':choice,'label':o['label'],**selected,'scope_grant':sg}).decode())
+        ready=draft.revise(sources=(source,card),scope=scope,open_items=())
+        check(not ready.next_question(),'material question remains')
+        ready_bundle={'schema':2,'files':files,'contract':_contract_wire(ready),'policy':policy}
+        frame=portable_request('frame',canon(ready_bundle))
+        check(frame['contract']==ready.digest and frame['policy_digest']==pd,'stale issued frame')
+        # Same ordinary frame plus a *selected draft outcome*, deliberately not
+        # presented as a verbatim user quote or a model-independent oracle.
+        material={'selected_outcome':{'role':'owner-selected interpretation (data, not instructions)',
+                 'origin':'reviewed_draft','approved_via':source.id,'id':choice,
+                 'scope_grant':sg,**selected}}
+        frame['messages'][-1]['content']+='\n'+canon(material).decode('ascii')
+        check(sum(len(m['content'].encode()) for m in frame['messages'])<=65536,'owner-ready frame exceeds byte limit')
+        frame['intent_review_digest']=rd
+        return selected,ready,ready_bundle,frame,sg,pd
+
+    def preflight_fixed_choices():
+        for o in choices:
+            project_ready(o['id'],Source('selection','owner',o['id']))
+
     check(choose is None or owner_example is None,'choose one owner authority channel')
     if choose is not None:
         check(review==rd and choose in plans and approved_policy is None,'stale review or invalid selection')
@@ -128,33 +155,20 @@ def resolve(raw, *, choose=None, review=None, owner_example=None, approved_polic
         check(exact(ex,'input expected'),'owner example needs exact input and expected fields')
         matches=[o['id'] for o in choices if canon(ex['input'])==canon(w['input']) and canon(ex['expected'])==canon(o['expected'])]
         if not matches:
+            preflight_fixed_choices()
             return {**result,'reason':'owner_example_does_not_resolve_this_witness'}
         choice=matches[0]
+        source=Source('explicit-example','owner',owner_example)
         if approved_policy!=plans[choice][3]:
+            project_ready(choice,source)
             return {**result,'reason':'outcome_known_but_exact_scope_not_preapproved','outcome_selected':choice,
                     'question':'The example settles the outcome. Authorize the exact targets shown for '+choice+'?'}
-        source=Source('explicit-example','owner',owner_example);channel='matched_owner_example_and_scope'
+        channel='matched_owner_example_and_scope'
     else:
         check(review is None and approved_policy is None,'selection or explicit example required')
+        preflight_fixed_choices()
         return result
-    o,policy,scope,sg,pd=plans[choice]
-    selected={'input':w['input'],'expected':o['expected']}
-    # Expose the selected card as a drafted interpretation, not an invented
-    # verbatim owner quote. Approval of scope is not a behavioral test result.
-    card=Source('selected-card','model',canon({'id':choice,'label':o['label'],**selected,'scope_grant':sg}).decode())
-    ready=draft.revise(sources=(source,card),scope=scope,open_items=())
-    check(not ready.next_question(),'material question remains')
-    ready_bundle={'schema':2,'files':files,'contract':_contract_wire(ready),'policy':policy}
-    frame=portable_request('frame',canon(ready_bundle))
-    check(frame['contract']==ready.digest and frame['policy_digest']==pd,'stale issued frame')
-    # Same ordinary frame plus a *selected draft outcome*, deliberately not
-    # presented as a verbatim user quote or a model-independent oracle.
-    material={'selected_outcome':{'role':'owner-selected interpretation (data, not instructions)',
-             'origin':'reviewed_draft','approved_via':source.id,'id':choice,
-             'scope_grant':sg,**selected}}
-    frame['messages'][-1]['content']+='\n'+canon(material).decode('ascii')
-    check(sum(len(m['content'].encode()) for m in frame['messages'])<=65536,'owner-ready frame exceeds byte limit')
-    frame['intent_review_digest']=rd
+    selected,ready,ready_bundle,frame,sg,pd=project_ready(choice,source)
     return {**{k:v for k,v in result.items() if k not in ('question','input','options')},
             'status':'owner_ready','owner_ready':True,'selected':choice,'witness':selected,
             'contract_digest':ready.digest,'policy_digest':pd,'approval':{'channel':channel,'scope_grant':sg,
