@@ -2,7 +2,7 @@
 
 **An experimental, static-first patch harness for smaller coding models.** The goal is to make a limited model's work easier to trust: give it only the authorized context, reject ambiguous or out-of-scope edits, protect the original, and release a patch only when the available evidence supports it. This is research software, not a claim of universal correctness, model uplift, or production isolation.
 
-> **Native WASI execution is on security hold.** The previously pinned Wasmtime 51.0.0 is affected by [GHSA-2w65-gj86-pqc2](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-2w65-gj86-pqc2). All three native execution profiles fail closed until a patched runtime is independently qualified. No verified runtime patch, model-driven run on that substrate, native guest execution, or fallback to host execution is available on this pin. Do not try to bypass the hold. [Runtime status and design](docs/python-wasi.md).
+> **Native WASI execution is on security hold.** The previously pinned Wasmtime 51.0.0 is affected by [GHSA-2w65-gj86-pqc2](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-2w65-gj86-pqc2). All three native execution profiles fail closed until a patched runtime is independently qualified. No verified runtime patch, model-driven run on that substrate, native guest execution, or fallback to host execution is available on this pin. Do not try to bypass the hold. [Runtime status and design](docs/python-wasi.md). [Offline quarantine assembly, not installation](docs/wasi-quarantine.md).
 
 ## Quick start
 
