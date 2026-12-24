@@ -86,11 +86,55 @@ class AnchorTests(unittest.TestCase):
         ):
             with self.subTest(old=old, key=key), self.assertRaisesRegex(ValueError, reason):
                 a.apply(tree, windows, shown, [edit(old, "?", key)])
-        with self.assertRaisesRegex(ValueError, "stale_span"):
+        # The error may identify only one already shown, live writable key.
+        # Non-matching error reasons, stale, unseen and multiple grants give no hint.
+        denial = {"reason":"span_not_issued_or_not_editable","applied":False,"edit":1}
+        for current, spans, shown, badkey, expected in (
+            (tree, windows, {k1}, "UNKNOWN_ID", k1),
+            (tree, windows, {k1,k2}, k2, k1),
+            (tree, windows, set(), "UNKNOWN_ID", None),
+            (tree, windows, {k2}, k2, None),
+            (cand, windows, {k1}, "UNKNOWN_ID", None),
+            (w.Snapshot(tree.files,frozenset()), windows, {k1}, k1, None),
+            (tree, {"CUSTOM_ID":windows[k1]}, {"CUSTOM_ID"}, "UNKNOWN_ID", None),
+        ):
+            with self.subTest(shown=shown, badkey=badkey, expected=expected):
+                with self.assertRaises(a.AnchorError) as err:
+                    a.apply(current,spans,shown,[edit("file-A","NEVER_ECHO_NEW",badkey)])
+                detail = denial if expected is None else {**denial,"issued_writable_span":expected}
+                self.assertEqual(err.exception.detail,detail)
+                self.assertEqual(str(err.exception),"span_not_issued_or_not_editable; edit=1")
+        # A wrong key provides no hint when its literal is not unique and
+        # contained in that one displayed writable span.
+        for old in ("ABSENT", "aa"):
+            with self.assertRaises(a.AnchorError) as err:
+                a.apply(tree,windows,{k1},[edit(old,"NEVER_ECHO_NEW","UNKNOWN_ID")])
+            self.assertEqual(err.exception.detail,denial)
+        with self.assertRaisesRegex(ValueError, "stale_span") as err:
             a.apply(cand, windows, {k1}, [edit("aaa", "bbb")])
+        self.assertEqual(err.exception.detail,{"reason":"stale_span","applied":False,"edit":1})
+        with self.assertRaises(a.AnchorError) as err:
+            a.apply(tree,windows,{k1},[edit("ABSENT","NEVER_ECHO_NEW",k1)])
+        self.assertEqual(err.exception.detail["reason"],"anchor_not_found")
+        self.assertNotIn("issued_writable_span",err.exception.detail)
+        self.assertNotIn("NEVER_ECHO_NEW",enc(err.exception.detail))
+        self.assertEqual(tree.files["unit.py"].data,b"aaa\nfile-A\n")
         # Exact same text in a second span of the *same file* is not ambiguous.
         raw = split_source(b"\n") + b"rate = 'other'\n"
         duplicate_tree, windows = fixture(raw)
+        with self.assertRaises(a.AnchorError) as err:
+            a.apply(duplicate_tree,windows,set(windows),[edit("rate =","RAIN =","UNKNOWN_ID")])
+        self.assertGreater(len(windows),1)
+        self.assertEqual(err.exception.detail,denial)
+        # A uniquely matching literal that crosses the protected span seam
+        # or splits a CRLF is not a valid basis for this ID hint either.
+        with self.assertRaises(a.AnchorError) as err:
+            a.apply(duplicate_tree,windows,{next(iter(windows))},[edit("'눈'\n","RAIN","UNKNOWN_ID")])
+        self.assertEqual(err.exception.detail,denial)
+        crlf_tree,crlf_windows=fixture(b"first\r\nsecond")
+        with self.assertRaises(a.AnchorError) as err:
+            a.apply(crlf_tree,crlf_windows,set(crlf_windows),[edit("first\r","FIRST","UNKNOWN_ID")])
+        self.assertEqual(err.exception.detail,denial)
         got = a.apply(duplicate_tree, windows, set(windows), [edit("rate =", "RAIN =")])
         self.assertEqual(got.files["unit.py"].data, raw.replace(b"rate =", b"RAIN =", 1))
 

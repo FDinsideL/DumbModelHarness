@@ -69,12 +69,17 @@ class RangeCLI(unittest.TestCase):
             else:
                 self.assertEqual((r['status'],r['observed_checks'],r['original_written']),('unverified',0,False))
                 self.assertIn('diagnostic_patch',r)
+            return r
         submit(row)
         submit(anchor)
         submit({**row,'view':span},'view requires the issued view= ID')
         submit({**anchor,'span':view},'span requires the issued span= ID')
         submit({**row,'view':'r:'+'0'*24},'range view was not issued in this frame')
-        submit({**anchor,'span':'v0:s999'},'span_not_issued_or_not_editable')
+        denied=submit({**anchor,'span':'v0:s999'},'span_not_issued_or_not_editable')
+        self.assertEqual(denied,{'schema':1,'status':'unverified',
+            'reason':'span_not_issued_or_not_editable','edit_diagnostic':{
+                'reason':'span_not_issued_or_not_editable','applied':False,'edit':1,
+                'issued_writable_span':span},'original_written':False})
         submit({**row,'first':0},'first and last must be one-based')
         submit({**row,'first':2,'last':1},'first and last must be one-based')
         submit({**row,'first':4,'last':4},'range not contained in the issued view')
