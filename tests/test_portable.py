@@ -28,6 +28,60 @@ class PortableTests(unittest.TestCase):
         inspected=portable.request("inspect",encoded({**self.data,"patch":r["diagnostic_patch"]}))
         self.assertEqual(inspected["candidate"],r["candidate"])
         self.assertEqual(inspected["observed_checks"],0)
+
+        # Optional legacy inspect pins are revision assertions, not fields to
+        # ignore. Use an exact patch that remains valid after unrelated drift.
+        from harness.contract import Contract, OpenItem
+        contract=Contract.from_request("Set the selected neutral rate to 2.",
+                                       read_paths=["prefs.txt","guide.txt"],edit_paths=["prefs.txt"])
+        def entry(raw,mode):
+            return {"base64":base64.b64encode(raw).decode(),"mode":mode}
+        bundle={"schema":1,"contract":json.loads(contract.canonical_json()),
+                "files":{"prefs.txt":entry(b"rate = 1\n",0o640),"guide.txt":entry(b"owner note\n",0o444)},
+                "patch":"--- a/prefs.txt\n+++ b/prefs.txt\n@@ -1 +1 @@\n-rate = 1\n+rate = 2\n"}
+        result=portable.request("inspect",encoded(bundle))
+        self.assertEqual((result["status"],result["observed_checks"],result["changed_paths"],result["original_written"]),
+                         ("unverified",0,["prefs.txt"],False))
+        pins={"base_digest":result["base"],"contract_digest":result["contract"]}
+        for selected in ({"base_digest":pins["base_digest"]},{"contract_digest":pins["contract_digest"]},pins):
+            self.assertEqual(encoded(portable.request("inspect",encoded({**bundle,**selected}))),encoded(result))
+        # A stale/malformed supplied pin must be rejected before the replay
+        # function is reached, even with the other correct pin or none at all.
+        def reject_pin(data,field):
+            with patch("harness.portable.workspace.apply_patch",side_effect=AssertionError("stale inspect replay")) as replay:
+                with self.assertRaisesRegex(ValueError,field):
+                    portable.request("inspect",encoded(data))
+                replay.assert_not_called()
+        for field in pins:
+            for bad in (None,True,42,[],{},"","0"*64,"G"*64):
+                for other_present in (False,True):
+                    with self.subTest(field=field,bad=bad,other_present=other_present):
+                        supplied=pins if other_present else {}
+                        reject_pin({**bundle,**supplied,field:bad},field)
+        drifted={**bundle,"files":{**bundle["files"],"guide.txt":entry(b"new owner note\n",0o444)}}
+        fresh=portable.request("inspect",encoded(drifted))
+        self.assertNotEqual(fresh["base"],result["base"])
+        self.assertEqual(fresh["contract"],result["contract"])
+        self.assertEqual(portable.request("inspect",encoded({**drifted,"contract_digest":pins["contract_digest"]})),fresh)
+        with self.subTest(revision="base"):
+            reject_pin({**drifted,**pins},"base_digest")
+        # A pending decision can still be inspected, with its own exact pin.
+        pending=contract.revise(open_items=(OpenItem("decision","What is the desired format?",("request",)),))
+        revised={**bundle,"contract":json.loads(pending.canonical_json())}
+        fresh=portable.request("inspect",encoded(revised))
+        self.assertEqual(fresh["base"],result["base"])
+        self.assertNotEqual(fresh["contract"],result["contract"])
+        self.assertEqual(fresh["status"],"unverified")
+        self.assertEqual(portable.request("inspect",encoded({**revised,"base_digest":pins["base_digest"]})),fresh)
+        self.assertEqual(portable.request("inspect",encoded({**revised,"base_digest":pins["base_digest"],"contract_digest":fresh["contract"]})),fresh)
+        with self.subTest(revision="contract"):
+            reject_pin({**revised,**pins},"contract_digest")
+        with self.assertRaises(ValueError):
+            portable.request("inspect",encoded({**bundle,**pins,"patch":"--- a/guide.txt\n+++ b/guide.txt\n@@ -1 +1 @@\n-owner note\n+changed\n"}))
+        # v1 frame still ignores optional pins; v1 propose still requires both.
+        self.assertEqual(portable.request("frame",encoded({**self.data,"base_digest":None,"contract_digest":"stale"})),f)
+        with self.assertRaises(ValueError):
+            portable.request("propose",encoded({**self.data,"action":action,"base_digest":f["base"]}))
     def test_reject_path_outside_or_invalid_bytes(self):
         from copy import deepcopy
         for what in ("scope","encoding","mode"):
