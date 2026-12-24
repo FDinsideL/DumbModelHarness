@@ -155,6 +155,41 @@ class StructuredPolicyTests(unittest.TestCase):
         d=bound(b)
         run("propose",{**d,"action":action({"type":"boolean","description":"Owner-approved text"})})
         with self.assertRaises(ValueError):run("propose",{**d,"action":action({"type":"boolean","description":"Other text"})})
+        # Unreferenced shapes remain validated and digest-bound, but do not
+        # consume model frame bytes. A feasible Boolean add must still work.
+        b=base();p=b["policy"]
+        p["rules"][0].update(path=["prefs","extra"],op="add")
+        b["contract"]["sources"].append(dict(id="keep",origin="owner",text="Preserve all other bytes."))
+        initial=snapshot(b)
+        small=run("frame",b)
+        p["shapes"]["spare"]={"const":"Z"*70123}
+        original=copy.deepcopy(b)
+        full=run("frame",b)
+        self.assertEqual(full["messages"],small["messages"])
+        self.assertEqual(full["base"],small["base"])
+        self.assertEqual(full["contract"],small["contract"])
+        self.assertNotEqual(full["policy_digest"],small["policy_digest"])
+        canonical=json.dumps(p,sort_keys=True,ensure_ascii=True,separators=(",",":"),allow_nan=False).encode()
+        self.assertEqual(full["policy_digest"],hashlib.sha256(b"weak-harness-structured-policy-v1\x00"+canonical).hexdigest())
+        d={**b,"base_digest":full["base"],"contract_digest":full["contract"],"policy_digest":full["policy_digest"]}
+        with self.assertRaisesRegex(ValueError,"stale or missing"):
+            run("propose",{**d,"policy_digest":small["policy_digest"],"action":action(True)})
+        r=run("propose",{**d,"action":action(True),"include_rollback":True})
+        candidate=ws.apply_patch(initial,r["diagnostic_patch"])
+        expected=b'{ "prefs": { "active": false, "extra": true }, "note": "preserve" }\n'
+        self.assertEqual(candidate.files["prefs.json"],ws.FileEntry(expected,initial.files["prefs.json"].mode))
+        self.assertEqual(ws.apply_patch(candidate,r["rollback_patch"]),initial)
+        self.assertEqual(r["observed_checks"],0)
+        self.assertFalse(r["original_written"]);self.assertFalse(r["project_execution"])
+        self.assertEqual(run("inspect",{**d,"patch":r["diagnostic_patch"]})["policy_receipt"],r["policy_receipt"])
+        self.assertEqual(b,original)
+        needed=copy.deepcopy(b);needed["policy"]["rules"][0]["shape"]="spare"
+        with self.assertRaisesRegex(ValueError,"byte limit"):
+            run("frame",needed)
+        invalid=copy.deepcopy(b);invalid["policy"]["shapes"]["spare"]="invalid-shape"
+        with self.assertRaisesRegex(ValueError,"unknown shape"):
+            run("frame",invalid)
+
     def test_guards_and_v1_do_not_mix(self):
         b=bound(base())
         for k in ("base_digest","contract_digest","policy_digest"):
