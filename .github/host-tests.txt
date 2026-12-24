@@ -22,6 +22,7 @@ test_exact_attribute_outcome.Scope
 test_frame_surface
 test_guest_fuel_cap
 test_guidance
+test_guidance_projection
 test_independent_acceptance
 test_intent
 test_legacy_object_base.LegacyPreflight
