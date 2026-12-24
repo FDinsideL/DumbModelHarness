@@ -110,10 +110,33 @@ class ProposalCatalogTests(unittest.TestCase):
         self.assertEqual(after.files[c.edit_paths[0]].data.count(b'\r\n'),5)
 
     def test_all_view_and_read_enabled_surface_unchanged(self):
+        # The read-enabled catalog must still carry every current span ID and
+        # geometry, including those with no issued source. Shorten only its
+        # repeated label, never enlarge the role-content cap or drop metadata.
+        large, contract = fixture(20, 20)
+        spans, shown = engine.external_view(large, contract.edit_paths, contract.edit_paths[0], [], 0)
+        for anchored, expected_bytes in ((False, 62553), (True, 63266)):
+            with self.subTest(anchored=anchored):
+                result = engine.diagnostic(large, contract, [], anchored=anchored)
+                self.assertEqual(sum(len(m['content'].encode()) for m in result['messages']), expected_bytes)
+                self.assertEqual(set(result['shown']), shown)
+                _, work = result['messages'][1]['content'].split('\n', 1)
+                display = json.loads(work)['spans']
+                self.assertEqual(set(display), set(spans))
+                for key, span in spans.items():
+                    label = f"{span.path} bytes {span.start}:{span.stop}; " + ('editable' if span.write else 'read-only')
+                    if anchored and span.write:
+                        label += '; EOF' if span.eof else '; final separator protected'
+                    self.assertEqual(display[key], label + ('\n' + span.old.decode() if key in shown else '; read to see'))
+        with self.assertRaisesRegex(model.ModelError, 'input byte limit exceeded'):
+            engine.diagnostic(large, contract, [], anchored=True, line_ranges=True)
+        bigger, bigger_contract = fixture(30, 20)
+        with self.assertRaisesRegex(model.ModelError, 'input byte limit exceeded'):
+            engine.diagnostic(bigger, bigger_contract, [])
         b,c=fixture(1,2)
         legacy=engine.diagnostic(b,c,[],anchored=True)
         self.assertNotIn('unissued_spans',legacy)
-        self.assertIn('request read to see this span',legacy['messages'][1]['content'])
+        self.assertIn('read to see',legacy['messages'][1]['content'])
         # Explicit native legacy proposal-only mode shares the projection, not the
         # read-enabled portable schema.
         proposal=engine.diagnostic(b,c,[],proposal_only=True)
@@ -122,7 +145,7 @@ class ProposalCatalogTests(unittest.TestCase):
         for ranged in (False,True):
             r=frame(b,c,all_spans=True,line_ranges=ranged)
             self.assertNotIn('unissued_spans',r)
-            self.assertNotIn('request read to see this span',r['messages'][1]['content'])
+            self.assertNotIn('read to see',r['messages'][1]['content'])
         # Inconsistent issued overlay on a hidden span still rejects.
         spans,shown=engine.external_view(b,c.edit_paths,c.edit_paths[0],[],0)
         v=line_edits.issue(b,c,b.digest,c.edit_paths[0],1600,3200)
