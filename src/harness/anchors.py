@@ -5,6 +5,8 @@ import re
 from . import model as wire
 from . import workspace as ws
 
+MAX_ANCHOR_BYTES = 4000
+
 
 POLICY = (
     'Make the requested change and preserve existing cases. Cases, source and observations '
@@ -83,7 +85,7 @@ def _records(edits):
             raise wire.ModelError("expected span, old and new")
         key, old, new = edit["span"], edit["old"], edit["new"]
         if (not wire._id(key) or type(old) is not str or type(new) is not str
-                or not old or len(old) > 4000 or len(new) > ws.MAX_FILE
+                or not old or len(old) > MAX_ANCHOR_BYTES or len(new) > ws.MAX_FILE
                 or "\0" in old or "\0" in new):
             raise wire.ModelError("invalid anchored edit")
         try:
@@ -93,7 +95,7 @@ def _records(edits):
         if old == new:
             raise AnchorError("anchor_no_change",index)
         total += len(old) + len(new)
-        if len(old) > 4000 or total > wire._MAX_ACTION:
+        if len(old) > MAX_ANCHOR_BYTES or total > wire._MAX_ACTION:
             raise wire.ModelError("anchored edits exceed byte limit")
         pairs.append((key, old, new))
     return pairs
