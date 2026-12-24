@@ -6,7 +6,7 @@ import subprocess
 import sys
 import unittest
 
-from harness.intent import resolve
+from harness.intent import canon, digest, resolve
 from harness.portable import request as portable
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -103,6 +103,99 @@ class TestOwnerIntent(unittest.TestCase):
         rc,r=call(spec,'--choose','opt0','--review',pending['review_digest'])
         self.assertEqual(rc,3);self.assertNotIn('bundle',r)
         self.assertEqual(call(spec,'--owner-example',ex,'--approved-policy',o['scope_grant'])[0],4)
+
+        # Independently fill a used scalar shape so the fully authorized
+        # frame, not the smaller review-only frame, reaches the exact cap.
+        def size(out):
+            return sum(len(m["content"].encode()) for m in out["frame"]["messages"])
+        def pending_only(out):
+            self.assertEqual(out["status"],"needs_decision")
+            self.assertFalse(out["owner_ready"])
+            self.assertEqual([o["id"] for o in out["options"]],["opt0","opt1"])
+            self.assertFalse({"frame","bundle","approval","contract_digest"} & out.keys())
+        def assert_exact_ready(out, option, source_id):
+            live=portable("frame",wire(out["bundle"]))
+            material={"selected_outcome":{"role":"owner-selected interpretation (data, not instructions)",
+                "origin":"reviewed_draft","approved_via":source_id,"id":option["id"],
+                "scope_grant":option["scope_grant"],**out["witness"]}}
+            live["messages"][-1]["content"]+="\n"+canon(material).decode("ascii")
+            live["intent_review_digest"]=out["review_digest"]
+            self.assertEqual(live,out["frame"])
+            self.assertEqual(live["contract"],out["contract_digest"])
+            self.assertEqual(live["policy_digest"],option["policy_digest"])
+            self.assertFalse(out["behavior_verified"])
+
+        spec=spec_for("csv")
+        spec["shapes"]["s1"]["const"]="X"
+        seed=resolve(wire(spec),choose="opt1",review=digest("intent-witness-v1",spec))
+        spec["shapes"]["s1"]["const"]+="X"*(65536-size(seed))
+        raw=wire(spec)
+        question=resolve(raw);pending_only(question)
+        exact=resolve(raw,choose="opt1",review=question["review_digest"])
+        self.assertEqual(size(exact),65536)
+        assert_exact_ready(exact,question["options"][1],"selection")
+
+        spec["shapes"]["s1"]["const"]+="X"
+        raw=wire(spec);current=digest("intent-witness-v1",spec)
+        with self.assertRaisesRegex(ValueError,"owner-ready frame exceeds byte limit"):
+            resolve(raw)
+        rc,refused=call(spec)
+        self.assertEqual((rc,refused["status"],refused["owner_ready"]),
+                         (3,"unverified",False))
+        self.assertEqual(refused["reason"],"owner-ready frame exceeds byte limit")
+        self.assertFalse({"frame","bundle","options","approval"} & refused.keys())
+        with self.assertRaisesRegex(ValueError,"owner-ready frame exceeds byte limit"):
+            resolve(raw,owner_example='{"input":{},"expected":null}')  # reopened fixed question
+        with self.assertRaisesRegex(ValueError,"owner-ready frame exceeds byte limit"):
+            resolve(raw,choose="opt1",review=current)
+        with self.assertRaisesRegex(ValueError,"stale review"):
+            resolve(raw,choose="opt0",review=question["review_digest"])
+        feasible=resolve(raw,choose="opt0",review=current)
+        self.assertTrue(feasible["owner_ready"]);self.assertLess(size(feasible),65536)
+
+        # The matched, selected scope question still works even though the
+        # other fixed choice does not fit as a fully authorized frame.
+        example=json.dumps({"input":spec["witness"]["input"],
+                            "expected":spec["witness"]["options"][0]["expected"]})
+        question=resolve(raw,owner_example=example);pending_only(question)
+        self.assertEqual(question["outcome_selected"],"opt0")
+        approved=resolve(raw,owner_example=example,approved_policy=question["options"][0]["scope_grant"])
+        self.assertTrue(approved["owner_ready"])
+        assert_exact_ready(approved,question["options"][0],"explicit-example")
+
+        # A known example's raw text, including whitespace outside its JSON
+        # object, affects the actual frame. Both ordinary options still fit.
+        spec=spec_for("csv"); spec["shapes"]["s1"]["const"]="Z"
+        example=json.dumps({"input":spec["witness"]["input"],
+                            "expected":spec["witness"]["options"][1]["expected"]},indent=2)+"   "
+        raw=wire(spec)
+        seed_question=resolve(raw,owner_example=example)
+        stale=seed_question["options"][1]["scope_grant"]
+        seed=resolve(raw,owner_example=example,approved_policy=stale)
+        spec["shapes"]["s1"]["const"]+="Z"*(65536-size(seed))
+        raw=wire(spec)
+        fixed=resolve(raw);pending_only(fixed)
+        for choice in fixed["options"]:
+            ready=resolve(raw,choose=choice["id"],review=fixed["review_digest"])
+            self.assertLess(size(ready),65536)
+        scope=resolve(raw,owner_example=example,approved_policy=stale);pending_only(scope)
+        self.assertEqual(scope["outcome_selected"],"opt1")
+        grant=scope["options"][1]["scope_grant"]
+        self.assertNotEqual(stale,grant)
+        exact=resolve(raw,owner_example=example,approved_policy=grant)
+        self.assertEqual(size(exact),65536)
+        self.assertEqual([s["text"] for s in exact["bundle"]["contract"]["sources"]
+                          if s["id"]=="explicit-example"],[example])
+        assert_exact_ready(exact,scope["options"][1],"explicit-example")
+        for supplied in (None,stale,grant):
+            with self.subTest(oversized_example_grant=supplied),self.assertRaisesRegex(ValueError,"owner-ready frame exceeds byte limit"):
+                resolve(raw,owner_example=example+" ",approved_policy=supplied)
+        rc,refused=call(spec,"--owner-example",example+" ")
+        self.assertEqual((rc,refused["status"],refused["owner_ready"]),
+                         (3,"unverified",False))
+        self.assertEqual(refused["reason"],"owner-ready frame exceeds byte limit")
+        self.assertFalse({"frame","bundle","options","approval"} & refused.keys())
+        self.assertEqual(resolve(raw),fixed)
 
     def test_rejects_self_approval_equal_witness_or_unrepresentable_plan(self):
         for shape in ['self_approval','equal','bad_path','different_input','bad_approval']:
