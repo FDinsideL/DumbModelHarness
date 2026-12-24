@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
-from harness import portable
+from harness import portable, workspace as ws
 
 ROOT=Path(__file__).resolve().parents[1]
 def packed(x):return json.dumps(x,ensure_ascii=True).encode("ascii")
@@ -28,7 +28,44 @@ def bound(b):
     f=run("frame",b)
     return {**b,"base_digest":f["base"],"contract_digest":f["contract"],"policy_digest":f["policy_digest"]}
 
+def toml_add(raw=b"", path=("active",)):
+    b=base("toml")
+    b["files"]["prefs.toml"]={"base64":base64.b64encode(raw).decode(),"mode":0o640}
+    b["policy"]["rules"][0].update(path=list(path),op="add")
+    return b
+
+def snapshot(bundle):
+    return ws.Snapshot({p:ws.FileEntry(base64.b64decode(r["base64"]),r["mode"])
+                        for p,r in bundle["files"].items()},
+                       frozenset(bundle["contract"]["scope"]["edit_paths"]))
+
 class StructuredPolicyTests(unittest.TestCase):
+    def assert_toml_replay(self, bundle, edits, output):
+        initial=snapshot(bundle)
+        expected=ws.Snapshot({**initial.files,"prefs.toml":ws.FileEntry(output,initial.files["prefs.toml"].mode)},
+                             initial.editable)
+        b=bound(bundle)
+        r=run("propose",{**b,"action":{"action":"propose","edits":edits},"include_rollback":True})
+        receipt=r["policy_receipt"]
+        self.assertEqual((r["status"],receipt["status"],r["observed_checks"]),("unverified","within_policy",0))
+        self.assertFalse(r["project_execution"]);self.assertFalse(r["original_written"])
+        self.assertFalse(r["host_tree_attested"])
+        self.assertEqual(r["candidate"],expected.digest)
+        self.assertEqual(r["diagnostic_patch"],ws.patch(initial,expected))
+        self.assertEqual(r["rollback_patch"],ws.patch(expected,initial))
+        self.assertEqual(ws.apply_patch(initial,r["diagnostic_patch"]),expected)
+        self.assertEqual(ws.apply_patch(expected,r["rollback_patch"]),initial)
+        self.assertTrue(receipt["rollback_replay_verified"]);self.assertEqual(receipt["rollback_base"],initial.digest)
+        self.assertEqual(receipt["forward_sha256"],hashlib.sha256(r["diagnostic_patch"].encode()).hexdigest())
+        self.assertEqual(receipt["rollback_sha256"],hashlib.sha256(r["rollback_patch"].encode()).hexdigest())
+        self.assertEqual(snapshot(bundle),initial)
+        inspected=run("inspect",{**b,"patch":r["diagnostic_patch"],"include_rollback":True})
+        self.assertEqual(inspected["policy_receipt"],receipt)
+        self.assertEqual(inspected["rollback_patch"],r["rollback_patch"])
+        self.assertEqual((inspected["status"],inspected["observed_checks"]),("unverified",0))
+        self.assertFalse(inspected["project_execution"]);self.assertFalse(inspected["original_written"])
+        return b,initial,expected,r
+
     def test_true_is_not_one(self):
         b=bound(base())
         for v in (1,None,{},[],"true",False):
@@ -55,6 +92,26 @@ class StructuredPolicyTests(unittest.TestCase):
         for mistake in ({"action":"propose","edits":[]},{"action":"propose","edits":[{"id":"r2","value":True}]},
                         {"action":"propose","edits":[{"id":"r1","value":True,"policy":"mine"}]}):
             with self.assertRaises(ValueError):run("propose",{**b,"action":mistake})
+        empty=bound(toml_add())
+        for label,proposal,reason in (
+                ("unissued rule",{"action":"propose","edits":[{"id":"r9","value":True}]},"all issued rule IDs"),
+                ("invalid value",action(1),"value violates closed shape"),
+                ("missing rule",{"action":"propose","edits":[]},"exactly one value"),
+                ("extra duplicate",{"action":"propose","edits":[{"id":"r1","value":True},{"id":"r1","value":True}]},"exactly one value")):
+            with self.subTest(empty_toml=label),self.assertRaisesRegex(ValueError,reason):
+                run("propose",{**empty,"action":proposal})
+        for key in ("base_digest","contract_digest","policy_digest"):
+            with self.subTest(empty_toml="stale "+key),self.assertRaisesRegex(ValueError,"stale or missing"):
+                run("propose",{**empty,key:"0"*64,"action":action(True)})
+        explicit=toml_add()
+        explicit["contract"]["scope"]["edit_regions"]=[dict(path="prefs.toml",start=0,stop=0,
+            source_sha256=hashlib.sha256(b"").hexdigest(),mode=0o640,operation="insert",source_id="req")]
+        with self.subTest(empty_toml="schema 2 explicit regions stay excluded"),self.assertRaisesRegex(ValueError,"owner byte regions"):
+            run("frame",explicit)
+        initial=snapshot(toml_add())
+        with self.subTest(empty_toml="generic empty anchor stays excluded"),self.assertRaisesRegex(ws.WorkspaceError,"nonempty exact anchor"):
+            ws.edit_exact(initial,"prefs.toml",initial.files["prefs.toml"].digest,b"",b"active = true\n")
+
     def test_overlap_and_closed_policy(self):
         b=base();r=b["policy"]["rules"][0]
         for op,pt in (("add",["prefs","active"]),("replace",["prefs","no"]),("add",["prefs","active","a"])):
@@ -79,6 +136,35 @@ class StructuredPolicyTests(unittest.TestCase):
         self.assertNotEqual(patch,r["diagnostic_patch"])
         with self.assertRaises(ValueError):run("inspect",{**b,"patch":patch})
         with self.assertRaises(ValueError):run("inspect",{**b,"patch":r["diagnostic_patch"].replace("true }","true  }")})
+        for label,raw,path,expected in (
+                ("first root add",b"",("active",),b"active = true\n"),
+                ("comment-only preserves bytes",b"# keep\n",("active",),b"# keep\nactive = true\n"),
+                ("existing table preserves header",b"[prefs]\n",("prefs","active"),b"[prefs]\nactive = true\n")):
+            with self.subTest(toml_add=label):
+                self.assert_toml_replay(toml_add(raw,path),action(True)["edits"],expected)
+        with self.subTest(toml_add="two roots lexical order; other paths and modes preserved"):
+            b=toml_add()
+            b["files"].update({"other.txt":{"base64":base64.b64encode(b"other\n").decode(),"mode":0o600},
+                               "read.txt":{"base64":base64.b64encode(b"read\n").decode(),"mode":0o444}})
+            b["contract"]["scope"]["read_paths"]+=["other.txt","read.txt"]
+            b["contract"]["scope"]["edit_paths"].append("other.txt")
+            b["policy"]["shapes"]["number"]="integer"
+            b["policy"]["rules"][0].update(path=["zed"],shape="number")
+            b["policy"]["rules"].append(dict(file="prefs.toml",path=["alpha"],op="add",shape="flag"))
+            edits=[{"id":"r2","value":False},{"id":"r1","value":7}]
+            bound_b,initial,expected,r=self.assert_toml_replay(b,edits,b"alpha = false\nzed = 7\n")
+            for label,candidate in (
+                    ("noncanonical spelling",ws.Snapshot({**expected.files,"prefs.toml":ws.FileEntry(b"alpha  = false\nzed = 7\n",0o640)},expected.editable)),
+                    ("unapproved writable file",ws.Snapshot({**expected.files,"other.txt":ws.FileEntry(b"changed\n",0o600)},expected.editable))):
+                with self.subTest(inspect=label),self.assertRaisesRegex(ValueError,"outside the deterministic authorized edit"):
+                    run("inspect",{**bound_b,"patch":ws.patch(initial,candidate)})
+            for label,patch in (
+                    ("read-only file",r["diagnostic_patch"]+"--- a/read.txt\n+++ b/read.txt\n@@ -1 +1 @@\n-read\n+rewrite\n"),
+                    ("new file",r["diagnostic_patch"]+"--- a/new.txt\n+++ b/new.txt\n@@ -0,0 +1 @@\n+new\n"),
+                    ("mode metadata",r["diagnostic_patch"]+"old mode 100640\nnew mode 100600\n")):
+                with self.subTest(inspect=label),self.assertRaises(ValueError):
+                    run("inspect",{**bound_b,"patch":patch})
+
     def test_infeasible_toml_contract_refused_before_model_frame(self):
         b=base("toml");b["files"]["prefs.toml"]["base64"]=base64.b64encode(b"[a.b]\nx=1\n").decode()
         r=b["policy"]["rules"][0];r.update(op="add")
@@ -86,15 +172,38 @@ class StructuredPolicyTests(unittest.TestCase):
                          (["a","b","new"],{"object":{"nested":"integer"}})):
             r["path"]=pt;b["policy"]["shapes"]["flag"]=shape
             with self.subTest(path=pt,shape=shape),self.assertRaises(ValueError):run("frame",b)
+        missing=toml_add();del missing["files"]["prefs.toml"]
+        readonly=toml_add();readonly["contract"]["scope"]["edit_paths"]=[]
+        replace=toml_add();replace["policy"]["rules"][0]["op"]="replace"
+        invalid_shape=toml_add();invalid_shape["policy"]["shapes"]["flag"]="null"
+        empty_json=base();empty_json["files"]["prefs.json"]["base64"]=""
+        empty_json["policy"]["rules"][0].update(path=["active"],op="add")
+        for label,bad,reason in (
+                ("missing existing file",missing,"bundle files must match"),
+                ("not writable",readonly,"policy file scope"),
+                ("missing parent",toml_add(path=("prefs","active")),"addressable existing object"),
+                ("replace absent",replace,"policy precondition"),
+                ("unsupported scalar",invalid_shape,"supported scalar"),
+                ("empty JSON is not a document",empty_json,"")):
+            with self.subTest(empty_toml=label),self.assertRaisesRegex(ValueError,reason):
+                run("frame",bad)
+
     def test_real_cli_json_and_toml(self):
         def cli(kind,b):
             p=subprocess.run([sys.executable,"-B","-m","harness","portable",kind],input=packed(b),
                              env={**os.environ,"PYTHONPATH":"src"},cwd=ROOT,capture_output=True,timeout=8)
             self.assertEqual(p.returncode,0,p.stdout+p.stderr);return json.loads(p.stdout)
-        for fmt in ("json","toml"):
-            b=base(fmt);f=cli("frame",b)
-            b.update(base_digest=f["base"],contract_digest=f["contract"],policy_digest=f["policy_digest"])
-            r=cli("propose",{**b,"action":action(True)})
-            i=cli("inspect",{**b,"patch":r["diagnostic_patch"]})
-            self.assertEqual(i["policy_receipt"]["status"],"within_policy")
-            self.assertFalse(i["project_execution"]);self.assertFalse(i["original_written"])
+        for label,b in (("JSON",base()),("nonempty TOML",base("toml")),("empty existing TOML",toml_add())):
+            with self.subTest(cli=label):
+                f=cli("frame",b)
+                b.update(base_digest=f["base"],contract_digest=f["contract"],policy_digest=f["policy_digest"])
+                r=cli("propose",{**b,"action":action(True),"include_rollback":True})
+                i=cli("inspect",{**b,"patch":r["diagnostic_patch"],"include_rollback":True})
+                self.assertEqual(i["policy_receipt"],r["policy_receipt"])
+                self.assertEqual(i["policy_receipt"]["status"],"within_policy")
+                self.assertEqual((i["status"],i["observed_checks"]),("unverified",0))
+                self.assertFalse(i["project_execution"]);self.assertFalse(i["original_written"])
+                if label=="empty existing TOML":
+                    self.assertEqual(r["diagnostic_patch"],"--- a/prefs.toml\n+++ b/prefs.toml\n@@ -0,0 +1 @@\n+active = true\n")
+                    self.assertEqual(r["rollback_patch"],"--- a/prefs.toml\n+++ b/prefs.toml\n@@ -1 +0,0 @@\n-active = true\n")
+                    self.assertEqual(i["rollback_patch"],r["rollback_patch"])
