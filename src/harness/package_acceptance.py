@@ -31,6 +31,7 @@ class Environments:
 
 def expected_environments(public, private):
     """Predict exact existing package runner identities, without starting workers."""
+    acceptance._require_identity_platform()
     from . import _python_wasi_worker as worker
     if Path(worker.__file__).resolve() != host.WORKER.resolve():
         raise acceptance.AdmissionError("package_acceptance_runtime_profile_changed")

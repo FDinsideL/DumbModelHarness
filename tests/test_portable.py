@@ -59,3 +59,33 @@ class UnsupportedHostTests(unittest.TestCase):
             rc=cli.main(["run","--repo","nonexistent","--contract","not-opened"])
         self.assertEqual(rc,3)
         self.assertEqual(json.loads(output.getvalue())["status"],"unverified")
+
+    def _assert_native_identity_unavailable(self, calculate):
+        import builtins
+        from harness import acceptance, python_wasi as host
+        real_import = builtins.__import__
+
+        def reject_worker(name, globals=None, locals=None, fromlist=(), level=0):
+            if (name == "resource" or name.endswith("_python_wasi_worker")
+                    or "_python_wasi_worker" in (fromlist or ())):
+                raise AssertionError("unsupported host attempted native worker import")
+            return real_import(name, globals, locals, fromlist, level)
+
+        for system in ("darwin", "win32"):
+            with self.subTest(system=system), patch.object(sys, "platform", system), \
+                    patch.object(builtins, "__import__", side_effect=reject_worker), \
+                    patch.object(host.subprocess, "Popen", side_effect=AssertionError("unexpected startup")), \
+                    patch.object(host.PythonWasiRunner, "__enter__", side_effect=AssertionError("unexpected runner")):
+                with self.assertRaisesRegex(acceptance.AdmissionError, "requires Linux.*held"):
+                    calculate()
+
+    def test_direct_identity_refuses_unsupported_platform_before_worker_import(self):
+        from harness import acceptance
+        self._assert_native_identity_unavailable(acceptance.expected_environment)
+
+    def test_package_identity_refuses_unsupported_platform_before_worker_import(self):
+        from harness import package_acceptance
+        from harness.contract import Contract
+        public = Contract.from_dict(json.loads((ROOT / "examples/package_labels/contract.json").read_bytes()))
+        self._assert_native_identity_unavailable(
+            lambda: package_acceptance.expected_environments(public, public))
