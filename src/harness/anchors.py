@@ -21,13 +21,16 @@ POLICY = (
 
 class AnchorError(wire.ModelError):
     """Structured public feedback. No submitted replacement or unknown ID is echoed."""
-    def __init__(self, code, edit=None, *, span=None, count=None, at=(), head_at=(), context=(), replacement_present=None):
+    def __init__(self, code, edit=None, *, span=None, count=None, at=(), head_at=(), context=(), replacement_present=None, issued_writable_span=None):
         d = {"reason":code, "applied":False}
         if edit is not None:
             d["edit"] = edit  # one-based in the submitted edits array
         # IDs are supplied only after authorization. Bound even custom callers' labels.
         if span is not None and re.fullmatch(r"v[0-9]{1,12}:[sr][0-9]{1,5}",span):
             d["span"] = span
+        if (code == "span_not_issued_or_not_editable" and type(issued_writable_span) is str
+                and re.fullmatch(r"v[0-9]{1,12}:[sr][0-9]{1,5}",issued_writable_span)):
+            d["issued_writable_span"] = issued_writable_span
         if count is not None:
             d.update(count=count, at=list(at))
         if replacement_present is not None:
@@ -133,6 +136,28 @@ def _seam(data):
     return int(data.endswith((b"\n", b"\r")))
 
 
+def _not_issued(tree, spans, shown, index, old):
+    # A diagnostic only: identify the sole displayed writable key if its current
+    # bytes contain the submitted literal exactly once within allowed boundaries.
+    # Never choose among multiple grants, inspect unseen keys, or rewrite an edit.
+    keys = [key for key in shown if key in spans and spans[key].write is True]
+    hint = None
+    if len(keys) == 1:
+        key = keys[0]
+        s = spans[key]
+        if s.path in tree.editable and s.path in tree.files:
+            raw = tree.files[s.path].data
+            if 0 <= s.start < s.stop <= len(raw) and raw[s.start:s.stop] == s.old:
+                count, at = _hits(s.old,old)
+                if count == 1:
+                    start = s.start + at[0]
+                    stop = start + len(old)
+                    if ((s.stop == len(raw) or stop <= s.stop - _seam(s.old))
+                            and not any(raw[max(0,n-1):n+1] == b"\r\n" for n in (start,stop))):
+                        hint = key
+    return AnchorError("span_not_issued_or_not_editable",index,issued_writable_span=hint)
+
+
 def apply(tree, spans, shown, edits):
     """The caller binds the complete base/contract/candidate digest before span lookup.
 
@@ -142,10 +167,10 @@ def apply(tree, spans, shown, edits):
     groups = {}
     for index, (key, old, new) in enumerate(_records(edits),1):
         if key not in shown or key not in spans:
-            raise AnchorError("span_not_issued_or_not_editable",index)
+            raise _not_issued(tree,spans,shown,index,old)
         s = spans[key]
         if not s.write or s.path not in tree.editable or s.path not in tree.files:
-            raise AnchorError("span_not_issued_or_not_editable",index)
+            raise _not_issued(tree,spans,shown,index,old)
         data = tree.files[s.path].data
         if not 0 <= s.start < s.stop <= len(data) or data[s.start:s.stop] != s.old:
             raise AnchorError("stale_span",index)
