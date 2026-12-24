@@ -1,0 +1,154 @@
+"""Neutral proposal/controller disclosure tests; metadata is not authorization."""
+from hashlib import sha256
+import json, unittest
+
+from harness import anchors, engine, line_edits, model, repair, verify, workspace as ws
+from harness.contract import Contract
+
+
+def fixture(n=3, rows=5, sep=b'\n', scoped=False):
+    paths=['pkg/section_'+'x'*72+f'/m{i:02d}.py' for i in range(n)]
+    files={}
+    for i,path in enumerate(paths):
+        lines=[]
+        for j in range(rows):
+            mark=f'# window-{i:02d}-{j:02d}'.encode()
+            lines.append(mark+b'.'*(1600-len(mark)-len(sep))+sep)
+        files[path]=ws.FileEntry(b''.join(lines),0o640 if i==0 else 0o600)
+    b=ws.Snapshot(files,frozenset(paths[:1]))
+    d=json.loads(Contract.from_request('Change only the requested marker',read_paths=paths,edit_paths=paths[:1]).canonical_json())
+    d['cases']=[dict(id='change',kind='change',argv=['python',paths[0],'change'],stdout='new\n',exit_code=0,source_id='request'),dict(id='keep',kind='preserve',argv=['python',paths[0],'keep'],stdout='stable\n',exit_code=0,source_id='request')]
+    if scoped:
+        raw=files[paths[0]].data
+        d['scope']['edit_regions']=[dict(path=paths[0],start=0,stop=len(b'# window-00-00'),operation='replace',mode=files[paths[0]].mode,source_sha256=sha256(raw).hexdigest(),source_id='request')]
+    return b,Contract.from_dict(d)
+
+
+def frame(b,c,reads=(),**opts):
+    return engine.diagnostic(b,c,reads,proposal_only=True,anchored=True,**opts)
+
+
+def action(b,c,edits,reads=(),**opts):
+    return frame(b,c,reads,action=json.dumps({'action':'propose','edits':edits}),expected_base=b.digest,expected_contract=c.digest,**opts)
+
+
+def anchor(key,old,new):
+    return dict(span=key,old=old,new=new)
+
+
+def catalog(spans,shown):
+    return {k:dict(path=s.path,start=s.start,stop=s.stop,path_editable=s.write,eof=s.eof) for k,s in spans.items() if k not in shown}
+
+
+class ProposalCatalogTests(unittest.TestCase):
+    def test_large_catalog_not_in_proposal_prompt_or_budget(self):
+        b,c=fixture(30,20)
+        spans,shown=engine.external_view(b,c.edit_paths,c.edit_paths[0],[],0,anchored=True)
+        self.assertEqual(len(spans),600)
+        r=frame(b,c)
+        self.assertEqual(r['unissued_spans'],catalog(spans,shown))
+        msg=r['messages'][1]['content']
+        intent,work=map(json.loads,msg.split('\n'))
+        self.assertEqual(set(work['spans']),shown)
+        self.assertTrue(all(p in intent['visible_cases']['owner_scope']['editable'] or p in intent['visible_cases']['owner_scope']['read_only'] for p in b.files))
+        self.assertNotIn('window-00-01',msg)
+        self.assertNotIn('not issued for this proposal',msg)
+        packet=model.LocalAdapter('http://127.0.0.1:1','neutral')._body(
+            engine.make_frame(c,spans,shown,anchored=True,proposal_only=True),128)
+        self.assertEqual(packet['messages'],r['messages'])
+        self.assertNotIn('unissued_spans',json.dumps(packet))
+        p=action(b,c,[anchor('v0:s1','# window-00-00','# selected')])
+        after=ws.apply_patch(b,p['diagnostic_patch'])
+        path=c.edit_paths[0]
+        self.assertEqual(after.files[path],ws.FileEntry(b.files[path].data.replace(b'# window-00-00',b'# selected'),0o640))
+        self.assertEqual({k:v for k,v in after.files.items() if k!=path},{k:v for k,v in b.files.items() if k!=path})
+        self.assertNotIn('unissued_spans',p)
+        self.assertNotIn('messages',p)
+        self.assertEqual(p['observed_checks'],0)
+
+    def test_controller_reissues_exact_id_and_limited_view(self):
+        b,c=fixture()
+        r=frame(b,c)
+        key='v0:s2'
+        self.assertTrue(r['unissued_spans'][key]['path_editable'])
+        denied=anchor(key,'# window-00-01','# chosen')
+        with self.assertRaisesRegex(anchors.AnchorError,'span_not_issued'):
+            action(b,c,[denied])
+        read=frame(b,c,[key],line_ranges=True)
+        self.assertNotIn(key,read['unissued_spans'])
+        self.assertEqual(read['shown'],['v0:s1',key])
+        self.assertIn('# window-00-01',read['messages'][1]['content'])
+        self.assertNotIn('# window-00-02',read['messages'][1]['content'])
+        self.assertEqual(ws.apply_patch(b,action(b,c,[denied],[key],line_ranges=True)['diagnostic_patch']).files[c.edit_paths[0]].data,b.files[c.edit_paths[0]].data.replace(b'# window-00-01',b'# chosen'))
+        ro='v0:s6'
+        self.assertFalse(r['unissued_spans'][ro]['path_editable'])
+        self.assertIn('# window-01-00',frame(b,c,[ro])['messages'][1]['content'])
+        with self.assertRaisesRegex(anchors.AnchorError,'span_not_issued'):
+            action(b,c,[anchor(ro,'# window-01-00','# forbidden')],[ro])
+        for reads in [[key,key],[key,'v0:s3','v0:s4'],['v0:s99']]:
+            with self.assertRaises(ValueError):frame(b,c,reads)
+        with self.assertRaisesRegex(ValueError,'stale base'):
+            frame(b,c,action=json.dumps({'action':'propose','edits':[denied]}),expected_base='0'*64,expected_contract=c.digest)
+        with self.assertRaisesRegex(anchors.AnchorError,'overlap'):
+            action(b,c,[denied,denied],[key])
+
+    def test_scope_and_numbered_crlf_stay_exact(self):
+        b,c=fixture(3,5,b'\r\n',True)
+        spans,shown=engine.external_view(b,c.edit_paths,c.edit_paths[0],['v0:s2'],0)
+        r=frame(b,c,['v0:s2'],line_ranges=True)
+        self.assertEqual(r['unissued_spans'],catalog(spans,shown))
+        self.assertIn('owner_edit_regions',r['messages'][1]['content'])
+        views=engine.range_views(b,c,b.digest,spans,shown)
+        self.assertEqual(set(r['line_view_ids']),set(views))
+        for v in views.values():
+            self.assertIn(line_edits.render_view(v),r['messages'][1]['content'])
+        denied=anchor('v0:s2','# window-00-01','# bad')
+        with self.assertRaises(ws.ScopeDenied):action(b,c,[denied],['v0:s2'],line_ranges=True)
+        p=action(b,c,[anchor('v0:s1','# window-00-00','# legal')],line_ranges=True)
+        after=ws.apply_patch(b,p['diagnostic_patch'])
+        self.assertEqual(after.files[c.edit_paths[0]].data,b.files[c.edit_paths[0]].data.replace(b'# window-00-00',b'# legal'))
+        self.assertEqual(after.files[c.edit_paths[0]].data.count(b'\r\n'),5)
+
+    def test_all_view_and_read_enabled_surface_unchanged(self):
+        b,c=fixture(1,2)
+        legacy=engine.diagnostic(b,c,[],anchored=True)
+        self.assertNotIn('unissued_spans',legacy)
+        self.assertIn('request read to see this span',legacy['messages'][1]['content'])
+        # Explicit native legacy proposal-only mode shares the projection, not the
+        # read-enabled portable schema.
+        proposal=engine.diagnostic(b,c,[],proposal_only=True)
+        self.assertEqual(proposal['unissued_spans'],frame(b,c)['unissued_spans'])
+        self.assertEqual(set(json.loads(proposal['messages'][1]['content'].split('\n')[1])['spans']),{'v0:s1'})
+        for ranged in (False,True):
+            r=frame(b,c,all_spans=True,line_ranges=ranged)
+            self.assertNotIn('unissued_spans',r)
+            self.assertNotIn('request read to see this span',r['messages'][1]['content'])
+        # Inconsistent issued overlay on a hidden span still rejects.
+        spans,shown=engine.external_view(b,c.edit_paths,c.edit_paths[0],[],0)
+        v=line_edits.issue(b,c,b.digest,c.edit_paths[0],1600,3200)
+        with self.assertRaisesRegex(ValueError,'undisclosed'):
+            engine.make_frame(c,spans,shown,anchored=True,proposal_only=True,issued={v.id:v})
+
+    def test_repair_catalog_rebound(self):
+        b,c=fixture(3,5)
+        prior=action(b,c,[anchor('v0:s1','# window-00-00','# wrong')])['diagnostic_patch']
+        bad=ws.apply_patch(b,prior)
+        class Runner:
+            def run(self,t,case,env,*,fresh):
+                return verify.Observation(0,b'stable\n' if case.kind=='preserve' else b'new\n' if b'# right' in t.files[c.edit_paths[0]].data else b'old\n',b'')
+        r=engine.check(b,prior,c,'neutral',Runner())
+        f=repair.frame_after_failure(b,c,prior,r,anchored=True,line_ranges=True)
+        spans,shown=repair._visible(bad,c,(),False,False)
+        self.assertEqual(f['candidate'],bad.digest)
+        self.assertEqual(f['unissued_spans'],catalog(spans,shown))
+        self.assertTrue(all(k.startswith('v1:') for k in f['unissued_spans']))
+        key=next(iter(shown))
+        act=json.dumps({'action':'propose','edits':[anchor(key,'# wrong','# right')]})
+        p=repair.compose(b,c,prior,[],act,b.digest,c.digest,bad.digest,anchored=True,line_ranges=True)
+        self.assertEqual(engine.check(b,p['diagnostic_patch'],c,'neutral',Runner())['status'],'observed_checks_passed')
+        with self.assertRaisesRegex(ValueError,'stale prior candidate'):
+            repair.compose(b,c,prior,[],act,b.digest,c.digest,'0'*64,anchored=True,line_ranges=True)
+        key=next(iter(f['unissued_spans']))
+        a=json.dumps({'action':'propose','edits':[anchor(key,'# window-00-01','# forbidden')]})
+        with self.assertRaisesRegex(anchors.AnchorError,'span_not_issued'):
+            repair.compose(b,c,prior,[],a,b.digest,c.digest,bad.digest,anchored=True,line_ranges=True)

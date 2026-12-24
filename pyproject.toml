@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "DumbModelHarness"
+version = "0.13.0"
+description = "Experimental static-first patch harness for bounded small-model changes"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+weak-harness = "harness.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

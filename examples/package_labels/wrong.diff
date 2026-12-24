@@ -1,0 +1,6 @@
+--- a/labels/formatting.py
++++ b/labels/formatting.py
+@@ -1,2 +1,2 @@
+ def key(value):
+-    return value.lower()
++    return value.strip().lower()

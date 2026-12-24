@@ -1,0 +1,15 @@
+{
+  "action": "propose",
+  "edits": [
+    {
+      "span": "v0:s1",
+      "old": "    parser.parse_args()",
+      "new": "    parser.add_argument(\"--columns\")\n    args = parser.parse_args()"
+    },
+    {
+      "span": "v0:s1",
+      "old": "    print(json.dumps(rows, ensure_ascii=False))",
+      "new": "    if args.columns is not None:\n        keys = args.columns.split(\",\")\n        rows = [{key: row[key] for key in keys} for row in rows]\n    print(json.dumps(rows, ensure_ascii=False))"
+    }
+  ]
+}

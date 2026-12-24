@@ -1,0 +1,22 @@
+# Where to look after an observed function failure
+
+> **Native WASI security hold.** Native measured function and package runs are temporarily disabled. The observed failures below are historical examples; static source guidance is not an observation. Do not execute the old runtime or bypass the hold. Do not fall back to unsandboxed host execution. [Runtime hold and requalification](python-wasi.md).
+
+A comparison says **what differed**, not which line caused it. On an authorized public-function run, the failing case already names a module and a function. The host can use that exact entry point to find a small set of places worth reading in the current snapshot, before asking a model to search the whole repository.
+
+For example, a case calls `pkg/api.py:clean`. Its body directly calls `fold`, imported from `pkg/text.py`. The location hint gives the line range of `clean` first, then that of `fold`. If the owner granted edits only in `api.py`, `fold` is labelled **read-only**. The hint can point back to listed preservation case IDs on those callables. It cannot change which outcomes are required, make a new input binding, or grant permission to edit either file.
+
+### What the hint means
+
+- `locations`: normally up to three named definitions, each with a snapshot-relative path, inclusive 1-based start/end lines, reason and write permission. The first is the case target; at most two others are **possible static calls**. When the same trusted public witness names distinct, measured unresolved change obligations or additional observed required preservation failures, their existing authorized call targets take priority over possible call leads. The union deduplicates locations and remains within eight locations and the same 2 KiB aggregate metadata limit and ordinary read budget. Common explicit local/imported calls and declared `src/package` sibling paths are recognized. Imported constants, methods, dynamically selected functions and arbitrary package re-exports are not guessed.
+- `preserve_case_ids`: up to four owner-authorized required preserve cases targeting those exact callables. For a multi-obligation witness, up to seven additional observed required preservation failures also carry 180-character-clipped actual/expected facts and case IDs, not merely a guard pointer. These refer only to the current public failed candidate, not hidden tests or an asserted causal fix. Other original cases and the owner's verbatim requirements still apply.
+- `widen: true`: some static leads couldn't be resolved or listed. Use ordinary permitted reads if needed. No new scope or extra model call is implicitly authorized. `widen: false` does **not** establish complete coverage. A duplicate, missing or unparseable entry produces no hint rather than a guess.
+- The input identifying the target is the trusted case after a real, observed failure in the explicitly chosen function profile. A general CLI script argument, an error message naming another path, model text and unobserved expectations do not authorize symbol lookup.
+
+### Limits and measurement
+
+`harness.localize.localize(snapshot, contract, witness, *, visible_paths=None)` reads in-memory immutable bytes only. A caller restricting disclosure must provide the fully disclosable path set; it intersects that set with the contract and snapshot. Locations are advisory at this snapshot only. No `open`, subject import, execution, type inference or dynamic tracing is involved. The worker's independent behavior checks and the existing exact source edit/scope rules are unchanged.
+
+Scanning is limited to three modules, 32 KiB each / 64 KiB total, with further lexical, nesting and AST-node limits. The compact JSON hint is capped at 2 KiB. Parser incompatibility or limits remove a lead rather than blocking the normal repair path. These limits do not expand which source files, program sizes or interpreters the execution backend supports.
+
+The synthetic 100-decoy fixture in `tests/test_localize.py` contains 3,642 source bytes. Its two relevant definition ranges total 59 bytes; the location metadata is 328 compact-JSON bytes. A frame showing both full files **plus** the hint costs more than the full files alone. Count the actual serialized source windows, full input/output messages, retries, calls and wall time in a matched trial, with ordinary search/read available in the comparison. Ranges and UTF-8 byte counts are not model-token counts, a fault diagnosis or evidence of increased solve rate.

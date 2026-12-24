@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "intent": "Trim only ordinary spaces at the ends of a label before lowercasing it. Keep tabs, accents, and internal spaces. Do not change the public entry module.",
+  "scope": {
+    "read_paths": [
+      "labels/__init__.py",
+      "labels/formatting.py",
+      "labels/report.py"
+    ],
+    "edit_paths": [
+      "labels/formatting.py"
+    ]
+  },
+  "sources": [
+    {
+      "id": "owner",
+      "origin": "owner",
+      "text": "Trim only ordinary spaces at the ends of a label before lowercasing it. Keep tabs, accents, and internal spaces. Do not change the public entry module."
+    }
+  ],
+  "cases": [
+    {
+      "id": "space",
+      "kind": "change",
+      "argv": [
+        "python",
+        "labels/report.py",
+        "label_for"
+      ],
+      "source_id": "owner",
+      "stdin": "{\"args\": [\" A \"], \"kwargs\": {}}",
+      "stdout": "{\"return\": \"a\"}",
+      "stderr": "",
+      "exit_code": 0,
+      "compare": "ordered_json"
+    },
+    {
+      "id": "tab",
+      "kind": "preserve",
+      "argv": [
+        "python",
+        "labels/report.py",
+        "label_for"
+      ],
+      "source_id": "owner",
+      "stdin": "{\"args\": [\"\\tB\\t\"], \"kwargs\": {}}",
+      "stdout": "{\"return\": \"\\tb\\t\"}",
+      "stderr": "",
+      "exit_code": 0,
+      "compare": "ordered_json"
+    },
+    {
+      "id": "accent",
+      "kind": "preserve",
+      "argv": [
+        "python",
+        "labels/report.py",
+        "label_for"
+      ],
+      "source_id": "owner",
+      "stdin": "{\"args\": [\"É té\"], \"kwargs\": {}}",
+      "stdout": "{\"return\": \"é té\"}",
+      "stderr": "",
+      "exit_code": 0,
+      "compare": "ordered_json"
+    }
+  ]
+}

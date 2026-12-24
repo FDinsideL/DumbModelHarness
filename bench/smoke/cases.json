@@ -1,0 +1,44 @@
+[
+  {
+    "id":"preserve-unicode-quoted",
+    "mode":"preserve",
+    "argv":[],
+    "stdin":"name,note\r\n유리,\"서울, 부산\"\r\nMia,\"say \"\"yes\"\"\"\r\n",
+    "stdout":"[{\"name\": \"유리\", \"note\": \"서울, 부산\"}, {\"name\": \"Mia\", \"note\": \"say \\\"yes\\\"\"}]\n"
+  },
+  {
+    "id":"preserve-empty-value",
+    "mode":"preserve",
+    "argv":[],
+    "stdin":"z,y,x\n,007,ok\n",
+    "stdout":"[{\"z\": \"\", \"y\": \"007\", \"x\": \"ok\"}]\n"
+  },
+  {
+    "id":"delta-multirow",
+    "mode":"delta",
+    "argv":["--columns","desc,id"],
+    "stdin":"id,extra,desc\n01,x,\"blue, teal\"\n02,y,\"two\nlines\"\n",
+    "stdout":"[{\"desc\": \"blue, teal\", \"id\": \"01\"}, {\"desc\": \"two\\nlines\", \"id\": \"02\"}]\n"
+  },
+  {
+    "id":"delta-single-unicode-key",
+    "mode":"delta",
+    "argv":["--columns","도시"],
+    "stdin":"ID,도시,tag\n9,서울,x\n",
+    "stdout":"[{\"도시\": \"서울\"}]\n"
+  },
+  {
+    "id":"delta-empty-rows",
+    "mode":"delta",
+    "argv":["--columns","y,x"],
+    "stdin":"x,y\n",
+    "stdout":"[]\n"
+  },
+  {
+    "id":"delta-all-reordered",
+    "mode":"delta",
+    "argv":["--columns","last,one,mid"],
+    "stdin":"one,mid,last\n01,2,3\n",
+    "stdout":"[{\"last\": \"3\", \"one\": \"01\", \"mid\": \"2\"}]\n"
+  }
+]

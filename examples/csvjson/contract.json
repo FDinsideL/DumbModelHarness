@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "intent": "Add --columns b,a (or another comma-separated list of existing, distinct column names) to output only those columns in the specified order. Keep the existing output when the flag is absent.",
+  "scope": {"read_paths": ["csvjson.py"], "edit_paths": ["csvjson.py"]},
+  "sources": [
+    {"id": "request", "origin": "owner", "text": "Add --columns b,a (or another comma-separated list of existing, distinct column names) to output only those columns in the specified order. Keep the existing output when the flag is absent."},
+    {"id": "example", "origin": "owner", "text": "With --columns b,a and stdin a,b,c followed by a row 1,2,3, return exit 0, no stderr, and JSON [{\"b\":\"2\",\"a\":\"1\"}] in that key order."}
+  ],
+  "cases": [
+    {"id": "columns", "kind": "change", "source_id": "example", "argv": ["python","csvjson.py","--columns","b,a"], "stdin": "a,b,c\n1,2,3\n", "stdout": "[{\"b\":\"2\",\"a\":\"1\"}]", "stderr": "", "exit_code": 0, "compare": "ordered_json"},
+    {"id": "plain", "kind": "preserve", "source_id": "request", "argv": ["python","csvjson.py"], "stdin": "a,b,c\n1,2,3\n"},
+    {"id": "quoted", "kind": "preserve", "source_id": "request", "argv": ["python","csvjson.py"], "stdin": "item,qty\n\"cup, blue\",7\n"}
+  ]
+}

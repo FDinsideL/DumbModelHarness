@@ -1,0 +1,9 @@
+{
+  "action": "propose",
+  "edits": [
+    {
+      "span": "v0:s1",
+      "replacement": "\"\"\"Read a CSV table on stdin and write an array of JSON objects.\"\"\"\nimport argparse\nimport csv\nimport json\nimport sys\n\n\ndef main():\n    parser = argparse.ArgumentParser()\n    parser.add_argument(\"--columns\")\n    args = parser.parse_args()\n    rows = list(csv.DictReader(sys.stdin))\n    if args.columns is not None:\n        keys = args.columns.split(\",\")\n        rows = [{key: row[key] for key in keys} for row in rows]\n    print(json.dumps(rows, ensure_ascii=False))\n\n\nif __name__ == \"__main__\":\n    main()\n"
+    }
+  ]
+}

@@ -1,0 +1,350 @@
+"""Sparse native CLI only: inert data, never a model, guest or subject interpreter."""
+import contextlib
+import hashlib
+import io
+import json
+import os
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from harness import cli, workspace as w
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class NativeSparseRangeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / 'subject'
+        self.repo.mkdir()
+        self.paths = ['alpha.py', 'beta.py', 'guard.py']
+        self.edits = self.paths[:2]
+        self.contents = {}
+        self.physical = {}
+        self.modes = {'alpha.py': 0o640, 'beta.py': 0o750, 'guard.py': 0o444}
+        for p in self.edits:
+            # Distinct large context and two duplicate local values. Alpha has
+            # mixed CRLF/LF; beta's final line is deliberately unterminated.
+            tag = p[0]
+            rows = []
+            for i in range(1, 431):
+                body = f'# {tag} row {i:04d} unrelated source {i * 13:06d} exact protected padding'.encode()
+                if i in (101, 301):
+                    body = ('setting = "한글"' if p == 'alpha.py' else 'setting = "雪"').encode()
+                if i == 401:
+                    body = b'# OMITTED-SENTINEL'
+                sep = b'\r\n' if p == 'alpha.py' and i % 2 else b'\n'
+                if p == 'beta.py' and i == 430:
+                    sep = b''
+                rows.append((body, sep))
+            self.physical[p] = rows
+            self.contents[p] = b''.join(b+s for b,s in rows)
+        self.physical['guard.py'] = [(b'# hidden guard',b'\n'),('# 보호된 문맥'.encode(),b'\r\n')]
+        self.contents['guard.py'] = b''.join(b+s for b,s in self.physical['guard.py'])
+        for p, content in self.contents.items():
+            f = self.repo / p
+            f.write_bytes(content)
+            os.chmod(f,self.modes[p])
+        self.intent = 'Replace only the specific two displayed settings; preserve every other byte.'
+        self.contract = self.root / 'contract.json'
+        self.contract.write_text(json.dumps({
+            'version':1, 'intent':self.intent,
+            'scope':{'read_paths':self.paths,'edit_paths':self.edits},
+            'sources':[{'id':'owner','origin':'owner','text':self.intent}],
+            'cases':[{'id':i,'kind':k,'source_id':'owner','required':True,'argv':['python','alpha.py'],
+                      'stdin':i,'exit_code':0,'stdout':'yes\n','stderr':''}
+                     for i,k in [('new','change'),('keep','preserve')]],
+        }))
+        self.common = ['--repo',str(self.repo),'--contract',str(self.contract)]
+        self.windows = [('alpha.py',99,103),('beta.py',299,303),('guard.py',2,2)]
+        self.base = w.capture(self.repo,self.paths,self.edits)
+        self.action = self.root / 'action.json'
+        self.assertGreater(sum(len(self.contents[p]) for p in self.edits),32768)
+        self.assertLess(sum(map(len,self.contents.values())),131072)
+
+    def cmd(self, *args):
+        stream=io.StringIO()
+        # Invoking the native public CLI, not any subject or adapter. If an
+        # accidental measured branch is reached, fail rather than run a guest.
+        with contextlib.redirect_stdout(stream), patch(
+                'harness.python_wasi.PythonWasiRunner',side_effect=AssertionError('unexpected VM invocation')):
+            rc=cli.main(list(args))
+        out=json.loads(stream.getvalue())
+        return rc,out
+
+    @staticmethod
+    def args_for(windows):
+        return [x for p,first,last in windows for x in ('--window',p,str(first),str(last))]
+
+    def frame(self, windows=None, *extra):
+        return self.cmd('frame',*self.common,*self.args_for(self.windows if windows is None else windows),*extra)
+
+    def propose(self, frame, edits, *, windows=None, extra=(), digest=None):
+        self.action.write_text(json.dumps({'action':'propose','edits':edits},ensure_ascii=False))
+        return self.cmd('propose',*self.common,*self.args_for(self.windows if windows is None else windows),
+                        '--base-digest',frame['base'],'--contract-digest',frame['contract'],
+                        '--frame-digest',frame['frame_digest'] if digest is None else digest,
+                        '--action',str(self.action),*extra)
+
+    def unchanged(self):
+        self.assertEqual(w.capture(self.repo,self.paths,self.edits),self.base)
+        for p in self.paths:
+            self.assertEqual((self.repo/p).read_bytes(),self.contents[p])
+            self.assertEqual(stat.S_IMODE((self.repo/p).stat().st_mode),self.modes[p])
+
+    def deny(self, rc, report):
+        self.assertEqual(rc,3,report)
+        self.assertEqual(report['status'],'unverified')
+        self.assertNotIn('diagnostic_patch',report)
+        self.assertNotIn('patch',report)
+
+    def assert_frame(self, frame):
+        self.assertEqual((frame['status'],frame['reason'],frame['observed_checks']),('unverified','sparse_range_frame',0))
+        self.assertFalse(frame['original_written'])
+        self.assertEqual(frame['candidate'],self.base.digest)
+        self.assertEqual(frame['prompt_bytes'],sum(len(x['content'].encode('utf8')) for x in frame['messages']))
+        self.assertEqual(len(frame['windows']),3)
+        self.assertEqual(frame['view_ids'],[m['view_id'] for m in frame['windows'] if m['writable']])
+        self.assertEqual(len(frame['view_ids']),2)
+        text=frame['messages'][1]['content']
+        self.assertNotIn('OMITTED-SENTINEL',text)
+        self.assertNotIn('# hidden guard',text)
+        terminators={'LF':b'\n','CRLF':b'\r\n','CR':b'\r','EOF':b''}
+        total=0
+        for item,(path,first,last) in zip(frame['windows'],self.windows):
+            expected=self.physical[path][first-1:last]
+            prior=b''.join(body+end for body,end in self.physical[path][:first-1])
+            expected_raw=b''.join(body+end for body,end in expected)
+            total+=len(expected_raw)
+            self.assertEqual((item['path'],item['first'],item['last']),(path,first,last))
+            self.assertEqual((item['start'],item['stop'],item['bytes']),(len(prior),len(prior)+len(expected_raw),len(expected_raw)))
+            self.assertEqual((item['sha256'],item['file_sha256'],item['mode']),(sha(expected_raw),sha(self.contents[path]),self.modes[path]))
+            self.assertEqual(item['writable'],path in self.edits)
+            if path not in self.edits:
+                self.assertIsNone(item['view_id'])
+            # Numbered logical rows + independently declared exact terminators
+            # must reconstruct raw source, including Unicode and mixed CRLF.
+            header='[WINDOW '+json.dumps(item,ensure_ascii=True,separators=(',',':'),sort_keys=True)+']\n'
+            self.assertEqual(text.count(header),1)
+            block=text.split(header,1)[1].split('\n')
+            row_text=block[1:1+len(expected)]
+            endings=[terminators[label] for label,n in item['terminators'] for _ in range(n)]
+            self.assertEqual(len(row_text),len(endings))
+            rebuilt=[]
+            for i,(line,end) in enumerate(zip(row_text,endings),1):
+                self.assertTrue(line.startswith(f'{i}|'))
+                rebuilt.append(line[len(f'{i}|'):].encode()+end)
+            self.assertEqual(b''.join(rebuilt),expected_raw)
+        self.assertEqual(frame['source_bytes'],total)
+        self.assertLess(frame['source_bytes'],1000)
+        self.assertNotIn('allowed_paths',frame)
+        self.assertNotIn('unified_paths',frame)
+
+    def legal(self, f, rows=('setting = "새 값"','setting = "新值"')):
+        return [dict(view=v,first=3,last=3,new_lines=[row]) for v,row in zip(f['view_ids'],rows)]
+
+    def test_actual_two_file_frame_reconstructs_bytes_and_roundtrip(self):
+        rc,f=self.frame()
+        self.assertEqual(rc,0,f)
+        self.assert_frame(f)
+        self.assertEqual(self.frame()[1]['frame_digest'],f['frame_digest'])
+        rc,r=self.propose(f,self.legal(f))
+        self.assertEqual((rc,r['status'],r['reason'],r['observed_checks']),(0,'unverified','diagnostic_proposal_only',0),r)
+        self.assertFalse(r['original_written'])
+        self.assertNotIn('patch',r)
+        self.assertEqual(r['previous_candidate'],self.base.digest)
+        self.assertEqual(sha(r['diagnostic_patch'].encode()),r['diagnostic_patch_sha256'])
+        changed=w.apply_patch(self.base,r['diagnostic_patch'])
+        self.assertEqual(changed.digest,r['candidate'])
+        for p,absolute,row in [('alpha.py',101,'setting = "새 값"'),('beta.py',301,'setting = "新值"')]:
+            expectation=list(self.physical[p]);expectation[absolute-1]=(row.encode(),expectation[absolute-1][1])
+            self.assertEqual(changed.files[p].data,b''.join(b+s for b,s in expectation))
+            self.assertEqual(changed.files[p].mode,self.modes[p])
+        self.assertEqual(changed.files['guard.py'],self.base.files['guard.py'])
+        inv=w.patch(changed,self.base)
+        self.assertEqual(sha(inv.encode()),r['inverse_sha256'])
+        self.assertEqual(w.apply_patch(changed,inv),self.base)
+        self.assertEqual(r['range_receipt']['local_inverse_sha256'],r['inverse_sha256'])
+        self.unchanged()
+
+    def test_refresh_retained_candidate_invalidates_all_prior_view_authority(self):
+        rc,f=self.frame();self.assertEqual(rc,0)
+        rc,first=self.propose(f,self.legal(f));self.assertEqual(rc,0,first)
+        retained=self.root/'retained.diff';retained.write_bytes(first['diagnostic_patch'].encode())
+        current=w.apply_patch(self.base,first['diagnostic_patch'])
+        prev=['--from-patch',str(retained),'--candidate-digest',current.digest]
+        rc,f2=self.frame(None,*prev);self.assertEqual(rc,0,f2)
+        self.assertEqual(f2['candidate'],current.digest)
+        self.assertNotEqual(f['frame_digest'],f2['frame_digest'])
+        self.assertFalse(set(f['view_ids'])&set(f2['view_ids']))
+        self.assertIn('setting = "새 값"',f2['messages'][1]['content'])
+        for kw in ({'extra':prev,'digest':f['frame_digest']},
+                   {'extra':prev,'windows':[('alpha.py',98,103),*self.windows[1:]]}):
+            self.deny(*self.propose(f2,self.legal(f2),**kw))
+        self.deny(*self.propose(f2,self.legal(f),extra=prev))
+        self.deny(*self.frame(None,'--from-patch',str(retained),'--candidate-digest','0'*64))
+        self.deny(*self.frame(None,'--from-patch',str(retained)))
+        rc,second=self.propose(f2,self.legal(f2,('setting = "third-a"','setting = "third-b"')),extra=prev)
+        self.assertEqual(rc,0,second)
+        self.assertEqual(second['previous_candidate'],current.digest)
+        final=w.apply_patch(self.base,second['diagnostic_patch'])
+        self.assertEqual(final.digest,second['candidate'])
+        self.assertEqual(w.apply_patch(final,w.patch(final,current)),current)
+        self.assertEqual(sha(w.patch(final,current).encode()),second['range_receipt']['local_inverse_sha256'])
+        self.assertEqual(w.apply_patch(final,w.patch(final,self.base)),self.base)
+        self.assertEqual(sha(w.patch(final,self.base).encode()),second['inverse_sha256'])
+        self.unchanged()
+
+    def test_atomic_rejection_unissued_overlap_bad_second_and_readonly(self):
+        rc,f=self.frame();self.assertEqual(rc,0)
+        ok=self.legal(f)
+        denied=[ok[:1]+[dict(ok[1],view='r:'+'0'*24)],
+                ok[:1]+[dict(ok[1],last=6)],
+                ok+[dict(ok[0],new_lines=['setting = "other"'])],
+                ok[:1]+[dict(ok[1],new_lines=['setting = "one"\nsetting = "two"'])],
+                [dict(ok[0],first=1,last=2,new_lines=['mixed separator row-count change'])],
+                ok[:1]+[dict(ok[1],new_lines=[])],
+                ok[:1]+[dict(ok[1],new_lines=['setting = "雪"'])]]
+        for index,action in enumerate(denied):
+            with self.subTest(index=index):
+                self.deny(*self.propose(f,action))
+                self.unchanged()
+        self.deny(*self.propose(f,ok,windows=[('alpha.py',99,103),('guard.py',2,2)]))
+        self.unchanged()
+
+    def test_window_caps_scope_mode_and_measured_mode_exclusions(self):
+        invalid=[
+            [('ungranted.py',1,1)],
+            [('alpha.py',0,1)],
+            [('alpha.py',5,3)],
+            [('alpha.py','１',2)],
+            [('alpha.py',431,431)],
+            [('alpha.py',1,201)],
+            [('alpha.py',1,150)],  # byte limit even when ≤200 rows
+            [('alpha.py',1,20),('alpha.py',20,25)],
+            [('alpha.py',1,20),('alpha.py',1,20)],
+            [('alpha.py',i,i) for i in range(1,18)],
+            [(p,a,a+109) for p in self.edits for a in (1,111,221)]  # each within view cap; aggregate >32 KiB
+        ]
+        for windows in invalid:
+            with self.subTest(windows=windows):
+                rc,out=self.frame(windows);self.deny(rc,out);self.assertNotIn('messages',out)
+        for extras in (['--read','v0:s1'],['--all'],['--large-view','--all'],['--legacy-spans'],
+                       ['--python-wasi',str(self.root/'no-runtime')],['--call-functions']):
+            with self.subTest(extras=extras):
+                rc,out=self.frame(None,*extras);self.deny(rc,out);self.assertNotIn('messages',out)
+        rc,f=self.frame();self.assertEqual(rc,0)
+        self.action.write_text(json.dumps({'action':'propose','edits':self.legal(f)}))
+        self.deny(*self.cmd('propose',*self.common,*self.args_for(self.windows),'--base-digest',f['base'],'--contract-digest',f['contract'],'--action',str(self.action)))
+        # Existing offline CLI remains an ordinary non-verified frame.
+        rc,old=self.cmd('frame',*self.common,'--line-ranges')
+        self.assertEqual((rc,old['status'],old['reason'],old['observed_checks']),(0,'unverified','diagnostic_frame',0))
+        self.assertNotIn('frame_digest',old)
+        self.unchanged()
+
+    def test_malformed_duplicate_raw_diff_and_oversized_action_denied(self):
+        rc,f=self.frame();self.assertEqual(rc,0,f)
+        common=['propose',*self.common,*self.args_for(self.windows),'--base-digest',f['base'],
+                '--contract-digest',f['contract'],'--frame-digest',f['frame_digest'],'--action',str(self.action)]
+        good=json.dumps({'action':'propose','edits':self.legal(f)}).encode()
+        cases=[b'{"action":"propose","action":"propose","edits":[]}',good[:-1],
+               b'--- a/alpha.py\n+++ b/alpha.py\n@@ -1 +1 @@\n-x\n+y\n',
+               b'{"action":"propose","edits":[]}',
+               b'{"action":"propose","edits":[]}'+b' '*24000,b'\xff',
+               json.dumps({'action':'propose','edits':[dict(self.legal(f)[0],first=True)]}).encode()]
+        for i,raw in enumerate(cases):
+            with self.subTest(i=i):
+                self.action.write_bytes(raw)
+                rc,r=self.cmd(*common)
+                self.deny(rc,r)
+                self.assertNotIn('Traceback',r['reason'])
+                self.unchanged()
+
+    def test_repetitive_context_refuses_oversized_canonical_patch_even_from_small_action(self):
+        repo=self.root/'repetitive'
+        repo.mkdir()
+        files=[f'p{i}.py' for i in range(5)]
+        before=b'# independently authored fixed neutral rows\n'*210+b'flag = "before"\n'+b'# untouched bytes follow\n'*150
+        after=before.replace(b'flag = "before"',b'flag = "after"')
+        for name in files:
+            (repo/name).write_bytes(before)
+            os.chmod(repo/name,0o644)
+        intent='Change the one visible neutral setting per file.'
+        cp=self.root/'repetitive.json'
+        cp.write_text(json.dumps({'version':1,'intent':intent,'scope':{'read_paths':files,'edit_paths':files},
+                                 'sources':[{'id':'owner','origin':'owner','text':intent}]}))
+        original=w.capture(repo,files,files)
+        would_be=w.Snapshot({p:w.FileEntry(after,0o644) for p in files},original.editable)
+        # Existing ordinary canonicalization of repeated text can expand far
+        # beyond the model's small action. Fail closed; do not widen output.
+        self.assertGreater(len(w.patch(original,would_be).encode()),24000)
+        flags=['--repo',str(repo),'--contract',str(cp),*self.args_for([(p,211,211) for p in files])]
+        rc,f=self.cmd('frame',*flags)
+        self.assertEqual(rc,0,f);self.assertEqual(f['source_bytes'],80)
+        self.action.write_text(json.dumps({'action':'propose','edits':[{'view':v,'first':1,'last':1,'new_lines':['flag = "after"']} for v in f['view_ids']]}))
+        rc,r=self.cmd('propose',*flags,'--frame-digest',f['frame_digest'],'--base-digest',f['base'],
+                      '--contract-digest',f['contract'],'--action',str(self.action))
+        self.deny(rc,r)
+        self.assertIn('patch or inverse exceeds byte limit',r['reason'])
+        self.assertEqual(w.capture(repo,files,files),original)
+
+    def test_serialized_frame_cap_counts_labels_and_terminators_not_only_raw_source(self):
+        repo=self.root/'label-heavy'
+        repo.mkdir()
+        name='rows.py'
+        raw=b''.join('abcdé'.encode()+(b'\r\n' if i%2 else b'\n') for i in range(3200))
+        self.assertLess(len(raw),32768)
+        (repo/name).write_bytes(raw)
+        intent='An inert source display limit check.'
+        cp=self.root/'frame-size.json'
+        cp.write_text(json.dumps({'version':1,'intent':intent,'scope':{'read_paths':[name],'edit_paths':[name]},
+                                 'sources':[{'id':'owner','origin':'owner','text':intent}]}))
+        windows=[(name,start,start+199) for start in range(1,3201,200)]
+        rc,r=self.cmd('frame','--repo',str(repo),'--contract',str(cp),*self.args_for(windows))
+        self.deny(rc,r)
+        self.assertIn('range frame exceeds byte limit',r['reason'])
+        self.assertNotIn('messages',r)
+        self.assertEqual((repo/name).read_bytes(),raw)
+
+    def test_explicit_unterminated_final_row_remains_unterminated(self):
+        windows=[('beta.py',429,430),('guard.py',2,2)]
+        rc,f=self.frame(windows)
+        self.assertEqual(rc,0,f)
+        self.assertEqual(f['windows'][0]['terminators'],[['LF',1],['EOF',1]])
+        view=f['view_ids'][0]
+        rc,r=self.propose(f,[dict(view=view,first=2,last=2,new_lines=['replacement EOF'])],windows=windows)
+        self.assertEqual(rc,0,r)
+        c=w.apply_patch(self.base,r['diagnostic_patch'])
+        wanted=self.contents['beta.py'][:-len(self.physical['beta.py'][-1][0])]+b'replacement EOF'
+        self.assertEqual(c.files['beta.py'].data,wanted)
+        self.assertFalse(wanted.endswith((b'\r',b'\n')))
+        self.assertEqual(w.apply_patch(c,w.patch(c,self.base)),self.base)
+        self.deny(*self.propose(f,[dict(view=view,first=2,last=2,new_lines=['first','extra'])],windows=windows))
+        self.unchanged()
+
+    def test_full_scope_drift_outside_disclosed_window_invalidates_replay(self):
+        rc,f=self.frame();self.assertEqual(rc,0)
+        # Drift in a never-shown readonly byte; complete snapshot binding, not
+        # just window digest, must prevent the old grant from being reused.
+        p=self.repo/'guard.py'
+        try:
+            os.chmod(p,0o644);p.write_bytes(self.contents['guard.py'].replace(b'hidden',b'changed'));os.chmod(p,0o444)
+            self.deny(*self.propose(f,self.legal(f)))
+            rc,g=self.frame();self.assertEqual(rc,0)
+            self.assertNotEqual(f['base'],g['base'])
+            self.assertNotEqual(f['frame_digest'],g['frame_digest'])
+            self.assertFalse(set(f['view_ids'])&set(g['view_ids']))
+        finally:
+            os.chmod(p,0o644);p.write_bytes(self.contents['guard.py']);os.chmod(p,0o444)
+        self.unchanged()
+
+
+if __name__=='__main__':
+    unittest.main()

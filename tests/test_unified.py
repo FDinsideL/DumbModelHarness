@@ -1,0 +1,88 @@
+"""Transport-only tests: immutable synthetic source bytes, no project import or runtime."""
+from hashlib import sha1, sha256
+import unittest
+from harness import unified as u, workspace as w
+from harness.contract import Contract
+
+class NativeUnified(unittest.TestCase):
+    def setup(self, text=b'one\ntwo\nthree\n', second=b'x\ny\n'):
+        self.c=Contract.from_request('Change selected lines.',read_paths=['a.py','b.py','note'],edit_paths=['a.py','b.py'])
+        self.b=w.Snapshot({'a.py':w.FileEntry(text,0o640),'b.py':w.FileEntry(second,0o600),'note':w.FileEntry(b'read only\n',0o444)},frozenset(self.c.edit_paths))
+    def setUp(self):self.setup()
+    def submit(self,s,*,cur=None,grant=None,pin=None):
+        cur=cur or self.b;return u.propose(self.b,cur,self.c,s,expected_current=pin or cur.digest,allowed_paths=grant if grant is not None else self.b.editable)
+    def diff(self,rows,p='a.py'):return (f'--- a/{p}\n+++ b/{p}\n').encode()+rows
+    def test_canonical_and_offset_repair_hashes(self):
+        expected=w.Snapshot({**self.b.files,'a.py':w.FileEntry(b'one\nnew\nthree\n',0o640)},self.b.editable);canonical=w.patch(self.b,expected)
+        raw=self.diff(b'@@ -18,3 +15,1 @@ user-supplied heading\n-two\n+new');fixed=self.diff(b'@@ -2,1 +2,1 @@ user-supplied heading\n-two\n+new\n')
+        for data in [canonical.encode(),raw]:
+            c,patch,r=self.submit(data);self.assertEqual(patch,canonical);self.assertEqual(c,expected);self.assertEqual(w.apply_patch(self.b,patch),expected)
+            self.assertEqual(r['inverse_sha256'],sha256(w.patch(c,self.b).encode()).hexdigest());self.assertEqual(r['observed_checks'],0)
+            if data==raw:
+                self.assertEqual(r['normalized_sha256'],sha256(fixed).hexdigest());self.assertEqual((r['mode'],r['transport_lf_added'],r['changed_headers'][0]['old_first']),('normalized_hunk_headers',True,2))
+            else:self.assertEqual((r['mode'],r['changed_headers'],r['transport_lf_added']),('exact_coordinates',[],False))
+    def test_scoped_current_relative_multi_file_cumulative_reverse(self):
+        d=self.diff(b'@@ -1 +1 @@\n-one\n+ONE\n');cur,_,_=self.submit(d)
+        inp=self.diff(b'@@ -5 +9 @@\n-two\n+z\n+zz\n')+self.diff(b'@@ -4 +3 @@\n-x\n+X\n',p='b.py')
+        c,p,r=self.submit(inp,cur=cur);self.assertEqual(c.files['a.py'],w.FileEntry(b'ONE\nz\nzz\nthree\n',0o640));self.assertEqual(c.files['b.py'].data,b'X\ny\n');self.assertEqual(w.apply_patch(self.b,p),c);self.assertEqual(r['cumulative_inverse_sha256'],sha256(w.patch(c,self.b).encode()).hexdigest())
+        with self.assertRaises(ValueError):self.submit(inp,cur=cur,pin=self.b.digest)
+        with self.assertRaises(ValueError):self.submit(self.diff(b'@@ -4 +3 @@\n-ONE\n+one\n'),cur=cur)
+    def test_crlf_and_no_terminal_lf(self):
+        self.setup('첫\r\nlast'.encode());r=self.diff('@@ -50,8 +50,7 @@\n 첫\r\n-last\n\\ No newline at end of file\n+끝\n\\ No newline at end of file'.encode());out,_,_=self.submit(r);self.assertEqual(out.files['a.py'].data,'첫\r\n끝'.encode())
+        with self.assertRaises(ValueError):self.submit(self.diff(b'@@ -1 +1 @@\n-last\n+new\n'))
+    def test_ambiguous_overlap_reorder_and_full_new_present(self):
+        self.setup(b'A\nA\nA\nZ\n');cases=[b'@@ -99,2 +99 @@\n-A\n-A\n+B\n',b'@@ -3 +3 @@\n-Z\n+one\n@@ -3 +3 @@\n-Z\n+two\n',b'@@ -3 +3 @@\n-Z\n+A\n',b'@@ -3 +3 @@\n-Z\n+one\n@@ -3,4 +3 @@\n-A\n-A\n-A\n+B\n',b'@@ -99,0 +99 @@\n+new\n']
+        for x in cases:
+            with self.subTest(raw=x),self.assertRaises(ValueError):self.submit(self.diff(x))
+    def test_malformed_unauthorized_overlong_and_limits(self):
+        valid=b'@@ -3 +2 @@\n-one\n+q\n';wire=self.diff(valid)
+        for bad in [wire+b'***\n',self.diff(valid,'note'),self.diff(valid,'../x'),b'index 111..222\n'+wire,wire + self.diff(valid),self.diff(valid+b'+'+b'x'*8193+b'\n'),self.diff(valid.replace(b'+q',b'+n\0q')),wire+b' '*24000]:
+            with self.subTest(bad=bad[:90]),self.assertRaises(ValueError):self.submit(bad)
+        with self.assertRaises(ValueError):self.submit(wire,grant=frozenset({'b.py'}))
+        for text in [b'a\rb',b'\0',b'\xff',b'x'*8193]:
+            self.assertFalse(u.supports_path('a.py',text))
+        self.assertTrue(u.supports_path('a.py',b'a\r\nb'))
+    def test_no_semantic_normalization_or_partial_old(self):
+        for old in [b' one',b'no',b'one\n-wrong neighbor',b'on']:
+            with self.assertRaises(ValueError):self.submit(self.diff(b'@@ -50 +50 @@\n-'+old+b'\n+new\n'))
+    def test_headerlike_rows_without_boundary_and_bad_modes(self):
+        self.setup(b'-- literal\n');n,_,_=self.submit(self.diff(b'@@ -3 +3 @@\n--- literal\n+++ literal replacement\n'));self.assertEqual(n.files['a.py'].data,b'++ literal replacement\n')
+        with self.assertRaises(ValueError):self.submit(b'diff --git a/a.py b/a.py\nold mode 100644\nnew mode 100755\n'+self.diff(b'@@ -3 +3 @@\n--- literal\n+new\n'))
+    def test_entirely_strict_can_choose_duplicate_or_zero_old_but_recovery_cannot(self):
+        self.setup(b'R\nR\nZ\n')
+        for d, expected in [(b'@@ -2 +2 @@\n-R\n+T\n',b'R\nT\nZ\n'),(b'@@ -1,0 +2 @@\n+X\n',b'R\nX\nR\nZ\n')]:
+            n,_,r=self.submit(self.diff(d));self.assertEqual(n.files['a.py'].data,expected);self.assertEqual(r['mode'],'exact_coordinates')
+            with self.assertRaises(ValueError):self.submit(self.diff(d+b'@@ -30 +30 @@\n-Z\n+Y\n'))
+        self.setup(b'');n,_,r=self.submit(self.diff(b'@@ -0,0 +1 @@\n+first\n'));self.assertEqual(n.files['a.py'].data,b'first\n')
+    def test_deletions_and_physical_coordinate_updates(self):
+        self.setup(b'a\nb\nc\nd\ne\n');n,_,r=self.submit(self.diff(b'@@ -9 +9 @@\n-a\n+x\n+y\n@@ -9 +9 @@\n-d\n'))
+        self.assertEqual(n.files['a.py'].data,b'x\ny\nb\nc\ne\n');self.assertEqual(r['changed_headers'][1]['exact'],[4,1,4,0])
+
+    def test_git_index_body_and_receipt(self):
+        def oid(data):return sha1(b'blob '+str(len(data)).encode()+b'\0'+data, usedforsecurity=False).hexdigest()
+        before,after=b'one\ntwo\nthree\n',b'one\nnew\nthree\n'
+        old,new=oid(before),oid(after)
+        body=self.diff(b'@@ -1,3 +1,3 @@\n one\n-two\n+new\n three\n')
+        for size in (7,40):
+            row=f'index {old[:size]}..{new[:size]} 100644\n'.encode()
+            raw=b'diff --git a/a.py b/a.py\n'+row+body
+            c,p,r=self.submit(raw)
+            self.assertEqual(c.files['a.py'],w.FileEntry(after,0o640))
+            self.assertEqual(w.apply_patch(self.b,p),c);self.assertEqual(w.apply_patch(c,w.patch(c,self.b)),self.b)
+            self.assertEqual(r['normalized_sha256'],sha256(raw).hexdigest())
+            self.assertEqual(r['git_index'],[dict(path='a.py',patch_row=2,declared=[old[:size],new[:size],'100644'],
+                computed_blob_sha1=[old,new],file_mode=0o640,metadata_sha256=sha256(row).hexdigest())])
+        self.assertNotIn('git_index',self.submit(body)[2])
+
+    def test_git_index_rejects_invalid_metadata_even_on_recovery(self):
+        def oid(data):return sha1(b'blob '+str(len(data)).encode()+b'\0'+data, usedforsecurity=False).hexdigest()
+        old,new=oid(b'one\ntwo\nthree\n'),oid(b'one\nnew\nthree\n')
+        g=b'diff --git a/a.py b/a.py\n'
+        good=f'index {old}..{new} 100644\n'.encode()
+        for h in (b'@@ -1,3 +1,3 @@',b'@@ -9,4 +9,4 @@'):
+            body=self.diff(h+b'\n one\n-two\n+new\n three\n')
+            for bad in (f'index {new}..{new}\n'.encode(),f'index {old}..{old}\n'.encode(),
+                        good.replace(b'100644',b'100755'),good*2,b'index '+b'a'*64+b'..'+b'b'*64+b'\n'):
+                with self.subTest(raw=bad),self.assertRaises(ValueError):self.submit(g+bad+body)
+            with self.assertRaises(ValueError):self.submit(good+body)
+            with self.assertRaises(ValueError):self.submit(g+good+body,grant=frozenset({'b.py'}))

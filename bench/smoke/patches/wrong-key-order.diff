@@ -1,0 +1,16 @@
+--- a/csvjson.py
++++ b/csvjson.py
+@@ -7,8 +7,12 @@
+ 
+ def main():
+     parser = argparse.ArgumentParser()
+-    parser.parse_args()
++    parser.add_argument("--columns")
++    args = parser.parse_args()
+     rows = list(csv.DictReader(sys.stdin))
++    if args.columns is not None:
++        keys = sorted(args.columns.split(","))
++        rows = [{key: row[key] for key in keys} for row in rows]
+     print(json.dumps(rows, ensure_ascii=False))
+ 
+ 
