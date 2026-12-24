@@ -449,7 +449,30 @@ def diagnostic(base, contract, reads, *, anchored=False, all_spans=False, action
             from .guidance import guided
             evidence,shown,_,leads=guided(base,contract,observation,spans,shown,spare_reads=0 if all_spans else max(0,2-len(reads)))
     spans,shown,issued,alias=complete_line_views(base,base,contract,spans,shown,0,anchored=anchored,line_ranges=line_ranges,all_spans=all_spans,large_view=large_view)
-    frame = make_frame(contract,spans,shown,evidence,anchored=anchored,proposal_only=proposal_only,owner_regions=owner_regions,complete_alias=alias,owner_full_label=all_spans and not line_ranges,**({"issued":issued} if issued else {}))
+    def render(visible, views):
+        return make_frame(contract,spans,visible,evidence,anchored=anchored,proposal_only=proposal_only,owner_regions=owner_regions,complete_alias=alias,owner_full_label=all_spans and not line_ranges,**({"issued":views} if views else {}))
+    frame = None
+    # For a case-free default, keep the existing read-only context and open
+    # the sole complete writable span if it fits. Never renumber or widen a
+    # partial grant; explicit reads and the existing two-extra-view bound stay.
+    if (proposal_only and observation is None and not contract.cases and not reads
+            and not all_spans and len(contract.edit_paths)==1
+            and set(base.files)==set(contract.read_paths)
+            and base.editable==frozenset(contract.edit_paths)
+            and not any(spans[key].write for key in shown)):
+        writable=[key for key,span in spans.items() if span.write and span.start==0 and span.eof]
+        if len(writable)==1:
+            extra=shown|{writable[0]}
+            views=range_views(base,contract,base.digest,spans,extra) if anchored and line_ranges else {}
+            try:
+                frame=render(extra,views)
+            except wire.ModelError as exc:
+                if type(exc) is not wire.ModelError or exc.args!=("input byte limit exceeded; narrow the view, not the contract",):
+                    raise
+            else:
+                shown,issued=extra,views
+    if frame is None:
+        frame=render(shown,issued)
     result = _answer("unverified","diagnostic_frame",base,contract,"not_executed",observed_checks=0)
     if observation is not None:
         result["reads_for_proposal"]=[] if all_spans else sorted(shown-{next(iter(spans))})
