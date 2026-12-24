@@ -1,18 +1,19 @@
 """Neutral proposal/controller disclosure tests; metadata is not authorization."""
 from hashlib import sha256
 import json, unittest
+from unittest.mock import patch
 
-from harness import anchors, engine, line_edits, model, repair, verify, workspace as ws
+from harness import anchors, engine, line_edits, model, range_packet, repair, verify, workspace as ws
 from harness.contract import Contract
 
 
-def fixture(n=3, rows=5, sep=b'\n', scoped=False):
-    paths=['pkg/section_'+'x'*72+f'/m{i:02d}.py' for i in range(n)]
+def fixture(n=3, rows=5, sep=b'\n', scoped=False, *, section='x'*72, comment=''):
+    paths=['pkg/section_'+section+f'/m{i:02d}.py' for i in range(n)]
     files={}
     for i,path in enumerate(paths):
         lines=[]
         for j in range(rows):
-            mark=f'# window-{i:02d}-{j:02d}'.encode()
+            mark=(f'# window-{i:02d}-{j:02d}'+comment).encode()
             lines.append(mark+b'.'*(1600-len(mark)-len(sep))+sep)
         files[path]=ws.FileEntry(b''.join(lines),0o640 if i==0 else 0o600)
     b=ws.Snapshot(files,frozenset(paths[:1]))
@@ -40,7 +41,46 @@ def catalog(spans,shown):
     return {k:dict(path=s.path,start=s.start,stop=s.stop,path_editable=s.write,eof=s.eof) for k,s in spans.items() if k not in shown}
 
 
+# Rebuild the exact previous presentation, without altering source selection
+# or any admission function. This is a role-byte control, not a tokenizer.
+def with_repeated_path(make):
+    render=line_edits.render_view
+    with patch.object(line_edits,'render_view',side_effect=lambda v,**kw:render(v)):
+        return make()
+
+
 class ProposalCatalogTests(unittest.TestCase):
+    def _assert_path_only(self,current,legacy,spans,views):
+        self.assertEqual({k:v for k,v in current.items() if k!='messages'},
+                         {k:v for k,v in legacy.items() if k!='messages'})
+        self.assertEqual(current['messages'][0],legacy['messages'][0])
+        old=legacy['messages'][1]['content'].encode()
+        rebuilt=old
+        expected=0
+        for v in views.values():
+            key,=(k for k,s in spans.items() if (s.path,s.start,s.stop)==(v.path,v.start,v.stop))
+            prefix=f'[SOURCE DATA "{key}"; '.encode()
+            size_at=rebuilt.index(prefix)+len(prefix)
+            delim=b' UTF-8 bytes]\n'
+            size_end=rebuilt.index(delim,size_at)
+            old_size=int(rebuilt[size_at:size_end])
+            body_at=size_end+len(delim)
+            body=rebuilt[body_at:body_at+old_size]
+            # Only remove the path from the adjacent duplicate bracket label.
+            original=f'; span={key} view={v.id}\n[{v.id} {v.path} relative lines; N| is display only]'.encode()
+            compact=f'; span={key} view={v.id}\n[{v.id} relative lines; N| is display only]'.encode()
+            self.assertEqual(body.count(original),1)
+            self.assertIn(f'{v.path} bytes {v.start}:{v.stop}; editable'.encode(),body)
+            self.assertIn(line_edits.render_view(v).encode(),body)
+            new_body=body.replace(original,compact,1)
+            self.assertEqual(old_size-len(new_body),len(v.path.encode())+1)
+            new_size=str(len(new_body)).encode()
+            expected+=len(v.path.encode())+1+size_end-size_at-len(new_size)
+            rebuilt=rebuilt[:size_at]+new_size+delim+new_body+rebuilt[body_at+old_size:]
+        self.assertEqual(current['messages'][1]['content'].encode(),rebuilt)
+        self.assertEqual(len(old)-len(rebuilt),expected)
+        return expected
+
     def test_large_catalog_not_in_proposal_prompt_or_budget(self):
         b,c=fixture(30,20)
         spans,shown=engine.external_view(b,c.edit_paths,c.edit_paths[0],[],0,anchored=True)
@@ -100,14 +140,29 @@ class ProposalCatalogTests(unittest.TestCase):
         self.assertIn('owner_edit_regions',r['messages'][1]['content'])
         views=engine.range_views(b,c,b.digest,spans,shown)
         self.assertEqual(set(r['line_view_ids']),set(views))
+        self._assert_path_only(r,with_repeated_path(lambda:frame(b,c,['v0:s2'],line_ranges=True)),spans,views)
         for v in views.values():
-            self.assertIn(line_edits.render_view(v),r['messages'][1]['content'])
+            self.assertIn(line_edits.render_view(v,include_path=False),r['messages'][1]['content'])
         denied=anchor('v0:s2','# window-00-01','# bad')
         with self.assertRaises(ws.ScopeDenied):action(b,c,[denied],['v0:s2'],line_ranges=True)
         p=action(b,c,[anchor('v0:s1','# window-00-00','# legal')],line_ranges=True)
         after=ws.apply_patch(b,p['diagnostic_patch'])
         self.assertEqual(after.files[c.edit_paths[0]].data,b.files[c.edit_paths[0]].data.replace(b'# window-00-00',b'# legal'))
         self.assertEqual(after.files[c.edit_paths[0]].data.count(b'\r\n'),5)
+
+        # UTF-8 path and row bytes, and sparse/standalone rendering unchanged.
+        b,c=fixture(2,2,b'\r\n',section='목록',comment=' café')
+        path=c.edit_paths[0]
+        spans,shown=engine.external_view(b,c.edit_paths,path,['v0:s2'],0)
+        views=engine.range_views(b,c,b.digest,spans,shown)
+        make=lambda:frame(b,c,['v0:s2'],line_ranges=True)
+        self._assert_path_only(make(),with_repeated_path(make),spans,views)
+        v=next(v for v in views.values() if v.start==0)
+        standalone=line_edits.render_view(v)
+        self.assertTrue(standalone.startswith(f'[{v.id} {path} relative lines; N| is display only]\n'))
+        self.assertIn('café',standalone)
+        sparse=range_packet.render(b,b,c,[[path,1,1]])
+        self.assertIn(standalone,sparse['messages'][1]['content'])
 
     def test_all_view_and_read_enabled_surface_unchanged(self):
         # The read-enabled catalog must still carry every current span ID and
@@ -143,14 +198,36 @@ class ProposalCatalogTests(unittest.TestCase):
         self.assertEqual(proposal['unissued_spans'],frame(b,c)['unissued_spans'])
         self.assertEqual(set(json.loads(proposal['messages'][1]['content'].split('\n')[1])['spans']),{'v0:s1'})
         for ranged in (False,True):
-            r=frame(b,c,all_spans=True,line_ranges=ranged)
+            make=lambda:frame(b,c,all_spans=True,line_ranges=ranged)
+            r=make()
             self.assertNotIn('unissued_spans',r)
             self.assertNotIn('read to see',r['messages'][1]['content'])
+            if ranged:
+                self.assertIn('v0:r1',r['shown'])
+                spans,shown=engine.external_view(b,c.edit_paths,c.edit_paths[0],[],0,all_spans=True)
+                self._assert_path_only(r,with_repeated_path(make),spans,engine.range_views(b,c,b.digest,spans,shown))
         # Inconsistent issued overlay on a hidden span still rejects.
         spans,shown=engine.external_view(b,c.edit_paths,c.edit_paths[0],[],0)
         v=line_edits.issue(b,c,b.digest,c.edit_paths[0],1600,3200)
         with self.assertRaisesRegex(ValueError,'undisclosed'):
             engine.make_frame(c,spans,shown,anchored=True,proposal_only=True,issued={v.id:v})
+
+        # Ten complete 1600-byte windows, beneath the ordinary 16 KiB cap.
+        # Each ASCII path is 91 bytes; the source-section byte count keeps its
+        # decimal width, so the exact role-content saving is 10 * (91 + 1).
+        b,c=fixture(1,10)
+        make=lambda:frame(b,c,all_spans=True,line_ranges=True)
+        current=make();legacy=with_repeated_path(make)
+        spans,shown=engine.external_view(b,c.edit_paths,c.edit_paths[0],[],0,all_spans=True)
+        views=engine.range_views(b,c,b.digest,spans,shown)
+        self.assertEqual(len(views),10)
+        self.assertEqual(len(c.edit_paths[0].encode()),91)
+        self.assertEqual(sum(len(m['content'].encode()) for m in legacy['messages']),21045)
+        self.assertEqual(self._assert_path_only(current,legacy,spans,views),920)
+        self.assertEqual(sum(len(m['content'].encode()) for m in current['messages']),20125)
+        assembled=engine.make_frame(c,spans,shown,anchored=True,proposal_only=True,issued=views)
+        self.assertEqual(assembled.messages(),current['messages'])
+        self.assertEqual(assembled.prompt_bytes,sum(len(m['content'].encode()) for m in current['messages']))
 
     def test_repair_catalog_rebound(self):
         b,c=fixture(3,5)
@@ -160,8 +237,11 @@ class ProposalCatalogTests(unittest.TestCase):
             def run(self,t,case,env,*,fresh):
                 return verify.Observation(0,b'stable\n' if case.kind=='preserve' else b'new\n' if b'# right' in t.files[c.edit_paths[0]].data else b'old\n',b'')
         r=engine.check(b,prior,c,'neutral',Runner())
-        f=repair.frame_after_failure(b,c,prior,r,anchored=True,line_ranges=True)
+        make=lambda:repair.frame_after_failure(b,c,prior,r,anchored=True,line_ranges=True)
+        f=make()
         spans,shown=repair._visible(bad,c,(),False,False)
+        views=engine.range_views(bad,c,b.digest,spans,shown)
+        self._assert_path_only(f,with_repeated_path(make),spans,views)
         self.assertEqual(f['candidate'],bad.digest)
         self.assertEqual(f['unissued_spans'],catalog(spans,shown))
         self.assertTrue(all(k.startswith('v1:') for k in f['unissued_spans']))
@@ -169,6 +249,13 @@ class ProposalCatalogTests(unittest.TestCase):
         act=json.dumps({'action':'propose','edits':[anchor(key,'# wrong','# right')]})
         p=repair.compose(b,c,prior,[],act,b.digest,c.digest,bad.digest,anchored=True,line_ranges=True)
         self.assertEqual(engine.check(b,p['diagnostic_patch'],c,'neutral',Runner())['status'],'observed_checks_passed')
+        v,=views.values()
+        row=v.data.decode().rstrip('\n').replace('# wrong','# right')
+        ranged=json.dumps({'action':'propose','edits':[dict(view=v.id,first=1,last=1,new_lines=[row])]})
+        q=repair.compose(b,c,prior,[],ranged,b.digest,c.digest,bad.digest,anchored=True,line_ranges=True)
+        self.assertEqual(q,p)
+        final=ws.apply_patch(b,q['diagnostic_patch'])
+        self.assertEqual(ws.apply_patch(final,ws.patch(final,b)),b)
         with self.assertRaisesRegex(ValueError,'stale prior candidate'):
             repair.compose(b,c,prior,[],act,b.digest,c.digest,'0'*64,anchored=True,line_ranges=True)
         key=next(iter(f['unissued_spans']))
