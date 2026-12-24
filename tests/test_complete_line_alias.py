@@ -106,6 +106,22 @@ class CompleteLineAliasTests(unittest.TestCase):
         with self.assertRaises(anchors.AnchorError):
             edit(b,c,[anchor('v0:r1',b'right = 2',b'right = 7')])
 
+        # Owning the editable text before/after a partial seam does not permit
+        # absorbing its protected newline. A proper owner subrange cannot
+        # acquire the complete alias as a way around this restriction.
+        for sep, token, key, fused, changed in (
+            (b'\n', b'limit = 1', 'v0:s1', b'limit = 1\r', b'limit = 9'),
+            (b'\r', b'right = 2', 'v0:s2', b'\nright = 2', b'right = 9'),
+        ):
+            with self.subTest(sep=sep):
+                b,c,raw,l,r=fixture(sep,owner=lambda raw:(raw.index(token),raw.index(token)+len(token),'replace'))
+                self.assertNotIn('v0:r1',view(b,c)['shown'])
+                with self.assertRaisesRegex(anchors.AnchorError,'protected_line_ending'):
+                    edit(b,c,[anchor(key,token,fused)])
+                self.assertEqual(apply(b,edit(b,c,[anchor(key,token,changed)])).files['toy.py'].data,
+                                 raw.replace(token,changed,1))
+                self.assertEqual(b.files['toy.py'].data,raw)
+
     def test_cap_edges_and_disjoint_atomic_multi_edit(self):
         def sized(total,rows):
             q,r=divmod(total,rows)

@@ -140,6 +140,7 @@ def apply(tree, spans, shown, edits):
     occur elsewhere in the file, but never twice in their selected span.
     """
     groups = {}
+    protected_edges = {}
     for index, (key, old, new) in enumerate(_records(edits),1):
         if key not in shown or key not in spans:
             raise AnchorError("span_not_issued_or_not_editable",index)
@@ -169,25 +170,48 @@ def apply(tree, spans, shown, edits):
         if any(data[max(0, n-1):n+1] == b"\r\n" for n in (start, stop)):
             raise AnchorError("anchor_splits_crlf",index,span=key,count=count,at=at)
         cuts = groups.setdefault(s.path, [])
-        if any(start < hi and lo < stop for lo,hi,_ in cuts):
+        if any(start < hi and lo < stop for lo,hi,_,_ in cuts):
             raise AnchorError("anchors_overlap",index,span=key,count=count,at=at)
-        cuts.append((start, stop, new))
+        cuts.append((start, stop, new, s.start == 0 and s.stop == len(data)))
+        # Only the grant USED by this cut matters, even when a full alias is issued.
+        # Retain both the edge and the exact original separator byte it protects.
+        if start == s.start and start > 0 and data[start-1:start] == b"\r":
+            protected_edges.setdefault(s.path, []).append((start, start-1, index, key, at))
+        if stop + 1 == s.stop < len(data) and data[stop:stop+1] == b"\n":
+            protected_edges.setdefault(s.path, []).append((stop, stop, index, key, at))
 
     draft = tree
     for path, cuts in groups.items():
         entry = tree.files[path]
         before = entry.data
-        if len(before) + sum(len(new) - (stop-start) for start, stop, new in cuts) > ws.MAX_FILE:
+        if len(before) + sum(len(new) - (stop-start) for start, stop, new, _ in cuts) > ws.MAX_FILE:
             raise ValueError("candidate exceeds file byte limit")
         pieces = []
         cursor = 0
-        for start, stop, new in sorted(cuts, key=lambda cut: cut[0]):
+        for start, stop, new, _ in sorted(cuts, key=lambda cut: cut[0]):
             if start < cursor:
                 raise ValueError("anchors_overlap")
             pieces.extend((before[cursor:start], new))
             cursor = stop
         pieces.append(before[cursor:])
         after = b"".join(pieces)
+        # Project protected edges through ALL cuts, including joint deletions.
+        for edge, protected, index, key, at in protected_edges.get(path, ()):
+            cover = next((c for c in cuts if c[0] <= protected < c[1]), None)
+            if cover is not None:
+                _, _, replacement, complete = cover
+                if not complete:
+                    raise AnchorError("anchor_spans_protected_line_ending",index,span=key,count=1,at=at)
+                # By non-overlap this cut starts at the LF, or ends just after
+                # the CR. A complete grant can deliberately replace that
+                # separator, but keeping it on the facing edge cannot launder
+                # a partial edit. Never check a different byte in its old slot.
+                if (protected == edge and not replacement.startswith(b"\n")
+                        or protected != edge and not replacement.endswith(b"\r")):
+                    continue
+            pos = edge + sum(len(new)-(hi-lo) for lo, hi, new, _ in cuts if hi <= edge)
+            if after[max(0, pos-1):pos+1] == b"\r\n":
+                raise AnchorError("anchor_spans_protected_line_ending",index,span=key,count=1,at=at)
         if before != after:
             draft = ws.edit_exact(draft, path, entry.digest, before, after)
     if draft is tree:
