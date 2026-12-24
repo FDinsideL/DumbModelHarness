@@ -129,7 +129,17 @@ def prepare(base, policy, rules, values):
     for file, edits in changes.items():
         old=base.files[file]
         data=codec.render(old.data,policy["files"][file],edits)
-        candidate=ws.edit_exact(candidate,file,old.digest,old.data,data)
+        if old.data == b"" and policy["files"][file] == "toml":
+            # An existing empty TOML root has no nonempty anchor. The approved
+            # deterministic add can use strict in-memory zero-line insertion
+            # without accepting a caller-supplied empty anchor elsewhere.
+            require(file in candidate.editable and candidate.files[file]==old and data
+                    and all(op=="add" and len(path)==1 for path,op,_ in edits),
+                    "empty TOML requires existing editable root additions")
+            inserted=ws.Snapshot({**candidate.files,file:ws.FileEntry(data,old.mode)},candidate.editable)
+            candidate=ws.apply_patch(candidate,ws.patch(candidate,inserted))
+        else:
+            candidate=ws.edit_exact(candidate,file,old.digest,old.data,data)
     return candidate
 
 
