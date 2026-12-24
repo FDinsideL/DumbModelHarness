@@ -58,6 +58,28 @@ class TestStructuredRendering(unittest.TestCase):
         expected=raw.replace(b'false # disabled\r\n',b'true # disabled\r\nadded = 0\r\n').replace(b'"leave"','"δ#e"'.encode())
         self.assertEqual(render(raw,'toml',changes),expected)
 
+        # Preserve lexically identical siblings and comments, even when the
+        # selected value is not a plain decimal and the prefix is UTF-8/CRLF.
+        numbers = [(b'+1_000',1000),(b'-8_765',-8765),(b'0xCa_FE',0xCAFE),
+                   (b'0o7_5_5',0o755),(b'0b10_01',0b1001),(b'0x0_0',0),
+                   (b'+1_2.3_4e-0_2',0.1234),(b'1e+0_2',100.0),
+                   (b'-0.0_4',-0.04),(b'2.0_0E-1_0',2e-10)]
+        for literal,value in numbers:
+            with self.subTest(literal=literal):
+                before=('# 눈\r\n[limits]\r\n').encode()+(
+                    b'selected  = '+literal+b'  # edit here\r\n'
+                    b'copy = '+literal+b' # exact sibling\r\n'
+                    b'active = false # switch\r\n')
+                parsed=decode(before,'toml')['limits']
+                self.assertEqual(type(parsed['selected']),type(value))
+                self.assertEqual(parsed['selected'],value)
+                changes=[(('limits','selected'),'replace',42),(('limits','active'),'replace',True)]
+                expected=before.replace(b'selected  = '+literal+b'  #',b'selected  = 42  #').replace(
+                    b'active = false',b'active = true')
+                self.assertEqual(render(before,'toml',changes),expected)
+                with self.assertRaisesRegex(ValueError,'no-op edit'):
+                    render(before,'toml',[(('limits','selected'),'replace',value)])
+
     def test_toml_new_global_with_pragma_and_eof(self):
         self.assertEqual(render(b'#:schema hello\n[a]\nx=1','toml',[(('note',),'add','ok')]),b'#:schema hello\nnote = "ok"\n[a]\nx=1')
         self.assertEqual(render(b'[x]\na=1','toml',[(('x','b'),'add',False)]),b'[x]\na=1\nb = false')
@@ -74,6 +96,33 @@ class TestStructuredRendering(unittest.TestCase):
                         [(('a','dot.key'),'add',False)],[(('a','z'),'add',float('nan'))]]:
             with self.subTest(changes=changes),self.assertRaises(ValueError):
                 render(b'[a]\nb=7','toml',changes)
+
+        # Malformed separators, signs, prefixes and digits are never guessed.
+        invalid=[b'1__0',b'1_',b'_1',b'01',b'0_1',b'01.0',b'1_.0',b'1._0',
+                 b'.1',b'1.',b'1e',b'1e_2',b'1e2_',b'1e+_2',b'1_e2',
+                 b'0x',b'0x_FF',b'0xF_',b'0xFG',b'0xF__F',b'+0x1',b'-0o7',
+                 b'+0b1',b'0XFF',b'0o8',b'0b2',b'+inf',b'-nan']
+        for literal in invalid:
+            with self.subTest(invalid_numeric=literal),self.assertRaises(ValueError):
+                decode(b'x = '+literal+b' # keep\n','toml')
+        with self.assertRaisesRegex(ValueError,'finite numbers only'):
+            decode(b'x=1e3_09\n','toml')
+        # The token cap counts the original underscores and radix prefix,
+        # independent of the parsed value. Long valid-looking input is bounded.
+        at_cap=b'0x'+b'0_'*616+b'1'
+        self.assertEqual(len(at_cap),1235)
+        self.assertEqual(decode(b'x='+at_cap,'toml')['x'],1)
+        for literal in (at_cap+b'0',b'0b'+b'0_'*8000+b'1'):
+            with self.subTest(token_length=len(literal)),self.assertRaisesRegex(ValueError,'numeric token limit'):
+                decode(b'x='+literal,'toml')
+        # Input integer guard and representable output integer cap are distinct.
+        with self.assertRaisesRegex(ValueError,'integer limit exceeded'):
+            decode(b'x=0x'+b'f'*1025,'toml')
+        with self.assertRaisesRegex(ValueError,'TOML integer out of bounds'):
+            render(b'x=0xFF\n','toml',[(('x',),'replace',1<<63)])
+        for literal in (b'1_000',b'0xFF',b'0o755',b'0b1010',b'1.0_0'):
+            with self.subTest(json_numeric=literal),self.assertRaises(ValueError):
+                decode(b'{"x":'+literal+b'}','json')
 
     def test_seeded_semantic_and_byte_preservation(self):
         rng=random.Random(719)
