@@ -20,6 +20,9 @@ ROSTER = (
     'test_intent.TestOwnerIntent.test_rejects_self_approval_equal_witness_or_unrepresentable_plan',
     'test_intent.TestOwnerIntent.test_stale_choices_and_pending_example_scope',
     'test_intent.TestOwnerIntent.test_three_real_cli_questions_then_choice_and_explicit_alternatives',
+    'test_intent.TestOwnerIntent.test_material_decimal_precision_loss_refused_before_owner_ready',
+    'test_intent.TestOwnerIntent.test_material_decimal_equivalent_spellings_preserve_typed_approval',
+    'test_intent.TestOwnerIntent.test_material_decimal_extreme_signed_zero_and_nonzero_underflow',
     'test_structured_policy.StructuredPolicyTests.test_cannot_replace_existing_subtree_or_scalar_with_object',
     'test_structured_policy.StructuredPolicyTests.test_exact_byte_scope_and_reverse',
     'test_structured_policy.StructuredPolicyTests.test_guards_and_v1_do_not_mix',
@@ -164,7 +167,7 @@ def test_ids(group):
 def run_roster():
     loader = unittest.TestLoader()
     suite = loader.loadTestsFromNames(ROSTER)
-    if loader.errors or len(ROSTER) != 74 or len(set(ROSTER)) != 74:
+    if loader.errors or len(ROSTER) != 77 or len(set(ROSTER)) != 77:
         raise SystemExit("Invalid reviewed portable roster")
     if tuple(test_ids(suite)) != ROSTER:
         raise SystemExit("Portable test discovery did not match the exact reviewed roster")
