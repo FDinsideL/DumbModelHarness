@@ -26,6 +26,7 @@ ROSTER = (
     'test_structured_policy.StructuredPolicyTests.test_infeasible_toml_contract_refused_before_model_frame',
     'test_structured_policy.StructuredPolicyTests.test_overlap_and_closed_policy',
     'test_structured_policy.StructuredPolicyTests.test_real_cli_json_and_toml',
+    'test_structured_policy.StructuredPolicyTests.test_real_cli_toml_horizontal_table_whitespace',
     'test_structured_policy.StructuredPolicyTests.test_shape_metadata_closed_explicit_allowed',
     'test_structured_policy.StructuredPolicyTests.test_true_is_not_one',
     'test_structured_frame.StructuredFrame.test_byte_limit_not_character_limit_and_never_clips',
@@ -43,6 +44,8 @@ ROSTER = (
     'test_structured_render.TestStructuredRendering.test_rejects_ambiguous_or_unsupported_edits',
     'test_structured_render.TestStructuredRendering.test_seeded_semantic_and_byte_preservation',
     'test_structured_render.TestStructuredRendering.test_toml_comment_crlf_nested_table_and_final_eol',
+    'test_structured_render.TestStructuredRendering.test_toml_horizontal_table_whitespace_preserves_exact_bytes',
+    'test_structured_render.TestStructuredRendering.test_toml_horizontal_table_whitespace_keeps_bounds_and_rejections',
     'test_structured_render.TestStructuredRendering.test_toml_new_global_with_pragma_and_eof',
     'test_structured_render.TestStructuredRendering.test_toml_unsupported_forms_fail_closed',
     'test_workspace.PortableWorkspaceTests.test_unicode_in_memory_is_platform_independent',
@@ -133,7 +136,7 @@ def test_ids(group):
 def run_roster():
     loader = unittest.TestLoader()
     suite = loader.loadTestsFromNames(ROSTER)
-    if loader.errors or len(ROSTER) != 43 or len(set(ROSTER)) != 43:
+    if loader.errors or len(ROSTER) != 46 or len(set(ROSTER)) != 46:
         raise SystemExit("Invalid reviewed portable roster")
     if tuple(test_ids(suite)) != ROSTER:
         raise SystemExit("Portable test discovery did not match the exact reviewed roster")

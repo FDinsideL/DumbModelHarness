@@ -1,9 +1,10 @@
 """Portable source edits: actual bytes are part of the contract."""
 import json
 import random
+import tomllib
 import unittest
 
-from harness.structured_render import decode, render, MAX_BYTES
+from harness.structured_render import decode, render, source_info, MAX_BYTES, MAX_DEPTH
 
 
 class TestStructuredRendering(unittest.TestCase):
@@ -79,6 +80,70 @@ class TestStructuredRendering(unittest.TestCase):
                 self.assertEqual(render(before,'toml',changes),expected)
                 with self.assertRaisesRegex(ValueError,'no-op edit'):
                     render(before,'toml',[(('limits','selected'),'replace',value)])
+
+    def test_toml_horizontal_table_whitespace_preserves_exact_bytes(self):
+        # Each spelling denotes the same logical table, not a different path.
+        for header in (b'[tool.labels]', b'[ tool.labels]', b'[tool.labels ]',
+                       b'[tool .labels]', b'[tool. labels]', b'[tool . labels]',
+                       b'[\ttool\t.\tlabels\t]', b' \t[ tool \t. labels ]\t'):
+            with self.subTest(header=header):
+                raw = ('# keep 설정\r\n').encode() + (
+                    header + b' # exact header\r\n'
+                    b'quota = 0xCA_FE # keep numeric spelling\r\n'
+                    b'active \t= false # selected\r\n'
+                    b'\r\n# next table\r\n[ other ]\r\nx=1')
+                expected = raw.replace(b'false # selected\r\n',
+                                       b'true # selected\r\nadded = 7\r\n')
+                tree, tables = source_info(raw, 'toml')
+                self.assertEqual(tree, tomllib.loads(raw.decode()))
+                self.assertEqual(tables, {(), ('tool', 'labels'), ('other',)})
+                edits = [(('tool','labels','active'),'replace',True),
+                         (('tool','labels','added'),'add',7)]
+                self.assertEqual(render(raw, 'toml', edits), expected)
+                self.assertEqual(decode(expected, 'toml'), tomllib.loads(expected.decode()))
+                with self.assertRaisesRegex(ValueError, 'addressable'):
+                    render(raw, 'toml', [(('tool','implicit'),'add',1)])
+
+        # Multiple explicit tables, insertion positions, EOF and legal bare keys.
+        raw = b'[ a ]\r\n[ a . b_0 \t. 9-z ] # empty nested table'
+        expected = (b'root = true\r\n[ a ]\r\nx = 2\r\n'
+                    b'[ a . b_0 \t. 9-z ] # empty nested table\r\ny = 3')
+        self.assertEqual(render(raw,'toml',[(('root',),'add',True),
+                         (('a','x'),'add',2),(('a','b_0','9-z','y'),'add',3)]),expected)
+
+    def test_toml_horizontal_table_whitespace_keeps_bounds_and_rejections(self):
+        for raw in (
+                b'[a.b]\nx=1\n[ a . b ]\ny=2\n',
+                b'[ a\t.b ]\nx=1\n[a.b]\ny=2\n',
+                b'[ a . b ]\nx=1\nx=2\n',
+                b'x=1\n[ x . y ]\n',
+                b'[ a . b ]\nx=1\n[ a ]\nb=7',
+                b'[ a..b ]\n', b'[ a . ]\n', b'[ . a ]\n', b'[ a b ]\n',
+                b'[\t]\n', b'[ a\n . b ]\n', b'[ a \r.b ]\n',
+                b'[ a\x0b.b ]\n', b'[ a\x0c.b ]\n', b'[ a\x00.b ]\n',
+                '[ a\u00a0.b ]\n'.encode(), '[ a .\u2003b ]\n'.encode(),
+                b'[ a . "b" ]\n', b'[[ a . b ]]\n', b'[ a . b ]\nx . y=1\n',
+                b'[ a . b ]\nx=[1]\n', b'[ a . b ]\nx={y=1}\n',
+                b'[ a . b ]\nx="""a\nb"""\n', b'[ a . b ]\nx=01\n'):
+            with self.subTest(raw=raw),self.assertRaises(ValueError):
+                decode(raw,'toml')
+
+        def at_depth(n):
+            return b'[ ' + b' .\t'.join([b'k'] * n) + b' ]'
+        self.assertIn(('k',)*MAX_DEPTH, source_info(at_depth(MAX_DEPTH),'toml')[1])
+        with self.assertRaisesRegex(ValueError,'over-deep table'):
+            decode(at_depth(MAX_DEPTH+1),'toml')
+        with self.assertRaisesRegex(ValueError,'over-deep assignment'):
+            decode(at_depth(MAX_DEPTH)+b'\nx=1','toml')
+
+        # At the existing byte cap, exact replacement works without whitespace
+        # normalization. Malformed near-cap header or an extra byte fails closed.
+        raw=b'[a'+b' '*(MAX_BYTES-len(b'[a]\nx=1'))+b']\nx=1'
+        self.assertEqual(len(raw),MAX_BYTES)
+        self.assertEqual(render(raw,'toml',[(('a','x'),'replace',2)]),raw[:-1]+b'2')
+        for invalid in (raw+b' ', raw.replace(b']',b'.')):
+            with self.subTest(length=len(invalid)),self.assertRaises(ValueError):
+                decode(invalid,'toml')
 
     def test_toml_new_global_with_pragma_and_eof(self):
         self.assertEqual(render(b'#:schema hello\n[a]\nx=1','toml',[(('note',),'add','ok')]),b'#:schema hello\nnote = "ok"\n[a]\nx=1')
