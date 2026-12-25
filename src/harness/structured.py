@@ -52,6 +52,19 @@ def validate_shape(shape, depth=0):
         raise ValueError("unknown shape; object fields are closed by default")
 
 
+def validate_required_integers(shape, fmt):
+    # Shapes have already passed grammar validation. Every field of a closed
+    # object is required; a general integer type is not a singleton constraint.
+    if type(shape) is str:
+        return
+    if "const" in shape:
+        if type(shape["const"]) is int:
+            codec.validate_integer_value(shape["const"], fmt)
+    else:
+        for child in shape["object"].values():
+            validate_required_integers(child, fmt)
+
+
 def shape_matches(v, shape):
     if type(shape) is str:
         return type(v) is TYPES[shape]
@@ -116,6 +129,7 @@ def compile_policy(policy, base):
             require(not ((spec=="null" or keys(spec, ("const",))) and shape_matches(old,spec)),
                     f"r{i}: singleton replacement would be a no-op")
             r["old"] = old
+        validate_required_integers(spec, formats[f])
         rules.append(r)
     require(set(formats) == {r["file"] for r in rules}, "each policy file needs a rule")
     canonical = json.dumps(policy, sort_keys=True, ensure_ascii=True, separators=(",",":"), allow_nan=False).encode()
