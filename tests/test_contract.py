@@ -143,6 +143,144 @@ class ContractTests(unittest.TestCase):
             with self.subTest(kw=kw), self.assertRaises(ContractError):
                 change(**kw)
 
+    @staticmethod
+    def _ordered_manifest(raw):
+        # Construct plain owner data without pre-validating Case so every load
+        # path independently exercises expected-stdout admission.
+        data = json.loads(new_request().canonical_json())
+        data["cases"] = [{"id": "columns", "kind": "change",
+                          "argv": ["python", "cli.py", "--cols", "b,a"],
+                          "source_id": "request", "stdout": raw,
+                          "compare": "ordered_json"}]
+        return data
+
+    def _ordered_admission(self, via, raw):
+        if via == "case":
+            return change(stdout=raw)
+        data = self._ordered_manifest(raw)
+        if via == "from_dict":
+            return Contract.from_dict(data).cases[0]
+        # The secure loader's parse/contract boundary on every platform; the
+        # actual Linux descriptor path is covered by a separate test below.
+        with patch("harness.contract._contract_bytes",
+                   return_value=json.dumps(data).encode("utf-8")):
+            return load_contract("owner.json").cases[0]
+
+    def test_ordered_json_accepts_finite_decimal_literals_and_raw_roundtrip(self):
+        from decimal import MAX_EMAX, MIN_ETINY
+        from harness.verify import _expected
+
+        huge = "1" + "0" * 5000
+        nested = '{"z":[true,-' + "9" * 5000 + '],"a":1e-33}'
+        for label, raw in (
+                ("large integer", huge), ("nested negative integer", nested),
+                ("finite large exponent", "1e5000"),
+                ("finite small exponent", "-2.01e-5000"),
+                ("Decimal maximum exponent", f"1e{MAX_EMAX}"),
+                ("Decimal minimum exponent", f"1e{MIN_ETINY}")):
+            for via in ("case", "from_dict", "load_contract"):
+                with self.subTest(label=label, via=via):
+                    case = self._ordered_admission(via, raw)
+                    self.assertEqual(case.stdout, raw)
+                    self.assertEqual(_expected(case)["stdout"], raw.encode("utf-8"))
+                    contract = new_request().revise(cases=[case])
+                    serialized = json.loads(contract.canonical_json())
+                    self.assertEqual(serialized["cases"][0]["stdout"], raw)
+                    restored = Contract.from_dict(serialized)
+                    self.assertEqual(restored.canonical_json(), contract.canonical_json())
+                    self.assertEqual(restored.digest, contract.digest)
+
+    def test_ordered_json_rejects_unrepresentable_decimal_without_context_changes(self):
+        from decimal import InvalidOperation, Inexact, MAX_EMAX, MIN_ETINY, getcontext, localcontext
+
+        positive = "1e" + "9" * 40
+        negative = "-1e-" + "9" * 40
+        bad = (positive, negative, '{"x":[1,' + positive + ']}',
+               '{"x":[1,' + negative + ']}', f"1e{MAX_EMAX + 1}",
+               f"1e{MIN_ETINY - 1}")
+        for trap in (True, False):
+            with localcontext() as ctx:
+                # The exact constructor is not constrained by caller precision
+                # or Emax/Emin. Preserve pre-existing flags as well as traps.
+                ctx.prec, ctx.Emax, ctx.Emin = 3, 9, -9
+                ctx.traps[InvalidOperation] = trap
+                ctx.clear_flags()
+                ctx.flags[Inexact] = True
+                before = (dict(ctx.flags), dict(ctx.traps), ctx.prec, ctx.Emax, ctx.Emin)
+                for raw in bad:
+                    for via in ("case", "from_dict", "load_contract"):
+                        with self.subTest(trap=trap, raw=raw, via=via):
+                            with self.assertRaises(ContractError):
+                                self._ordered_admission(via, raw)
+                            self.assertIs(getcontext(), ctx)
+                            self.assertEqual((dict(ctx.flags), dict(ctx.traps), ctx.prec, ctx.Emax, ctx.Emin), before)
+                for raw in ("1e5000", "-2.01e-5000", f"1e{MAX_EMAX}"):
+                    for via in ("case", "from_dict", "load_contract"):
+                        with self.subTest(trap=trap, valid=raw, via=via):
+                            self.assertEqual(self._ordered_admission(via, raw).stdout, raw)
+                            self.assertIs(getcontext(), ctx)
+                            self.assertEqual((dict(ctx.flags), dict(ctx.traps), ctx.prec, ctx.Emax, ctx.Emin), before)
+
+    def test_ordered_json_preserves_strict_grammar_legacy_parser_and_digest(self):
+        import math
+        from harness.contract import _read_json
+        from harness.verify import _ordered
+
+        for raw in ('{"x":{"a":1,"a":2}}', '[0,1,]', 'NaN', '{"v":Infinity}', '-Infinity',
+                    '[' * (MAX_JSON_DEPTH + 1) + '0' + ']' * (MAX_JSON_DEPTH + 1)):
+            with self.subTest(raw=raw), self.assertRaises(ContractError):
+                change(stdout=raw)
+        for raw in ('[' * MAX_JSON_DEPTH + '0' + ']' * MAX_JSON_DEPTH,
+                    r'{"z":"NaN Infinity [ ] \"","q":"\ud800"}',
+                    ' {"b":true,"a":1.00,"n":null,"x":[-0,0.1]}\n'):
+            with self.subTest(valid=raw):
+                self.assertEqual(change(stdout=raw).stdout, raw)
+                _ordered(raw.encode("utf-8"))
+        # Preserve the existing order-sensitive, raw-text contract identity.
+        ordinary = ' { "b": 1.00, "a": [-0, true, null] }\n'
+        existing = new_request().revise(cases=[change(stdout=ordinary)])
+        self.assertEqual(existing.digest, "4044e86a3dbe6aadb3017f054d59c0611f0da2b0ee59e61d15bdb6a2f9be8830")
+        self.assertNotEqual(existing.digest,
+                            new_request().revise(cases=[change(stdout=ordinary.strip())]).digest)
+        exact = "not JSON: 1e" + "9" * 40
+        self.assertEqual(change(stdout=exact, compare="exact").stdout, exact)
+        # The shared default manifest/preservation parser still uses the same
+        # ordinary int/float decoder and its ordinary integer digit guard.
+        legacy = _read_json('{"n":7,"x":1.25,"nested":[true,null],"huge":1e5000}')
+        self.assertIs(type(legacy["n"]), int)
+        self.assertIs(type(legacy["x"]), float)
+        self.assertIs(legacy["nested"][0], True)
+        self.assertIsNone(legacy["nested"][1])
+        self.assertIs(type(legacy["huge"]), float)
+        self.assertTrue(math.isinf(legacy["huge"]))
+        huge = "7" * 5001
+        try:
+            ordinary_int = json.loads(huge)
+        except ValueError:
+            with self.assertRaises(ContractError):
+                _read_json(huge)
+        else:
+            self.assertIs(type(_read_json(huge)), int)
+            self.assertEqual(_read_json(huge), ordinary_int)
+
+    @unittest.skipUnless(hasattr(os, "O_PATH") and Path("/proc/self/fd").is_dir(), "Linux descriptor loader")
+    def test_ordered_json_decimal_domain_actual_manifest_loader(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp, "owner.json")
+            for label, raw in (("large", "1" + "0" * 5000),
+                               ("nested", '{"v":[-1e5000,2e-5000]}')):
+                with self.subTest(label=label):
+                    p.write_bytes(json.dumps(self._ordered_manifest(raw)).encode("utf-8"))
+                    declared = load_contract(p)
+                    self.assertEqual(declared.cases[0].stdout, raw)
+                    p.write_bytes(declared.canonical_json().encode("utf-8"))
+                    self.assertEqual(load_contract(p).digest, declared.digest)
+            for raw in ("1e" + "9" * 40, '{"x":[-1e-' + "9" * 40 + ']}'):
+                with self.subTest(raw=raw):
+                    p.write_bytes(json.dumps(self._ordered_manifest(raw)).encode("utf-8"))
+                    with self.assertRaises(ContractError):
+                        load_contract(p)
+
     @unittest.skipUnless(hasattr(os, "O_PATH") and Path("/proc/self/fd").is_dir(), "Linux descriptor loader")
     def test_contract_file_size_utf8_and_depth(self):
         with tempfile.TemporaryDirectory() as tmp:
