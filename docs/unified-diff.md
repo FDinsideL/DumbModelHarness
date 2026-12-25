@@ -84,6 +84,13 @@ shell commands). Edits require a nonempty complete block and nonempty replacemen
 rows; pure deletion/zero-width insertion is not supported by this action. Change
 row count only where the original separators make that unambiguous.
 
+To add a line next to an existing row, select just that row (`first=last`).
+For example, if the view shows `2|    count = 1`, use
+`"new_lines":["    count = 1","    total = count"]` to add the second line
+**after** it. To add a comment **before** it instead, use
+`"new_lines":["    # Starting value","    count = 1"]`. Copy the original
+text including whitespace, but not `2|`. Omitting the original replaces it.
+
 There are at most 16 non-overlapping windows, 8 KiB/200 rows per window,
 32 KiB of displayed source and 64 KiB of rendered messages **per frame**.
 The external caller must charge repeated/extra displays against its own cumulative

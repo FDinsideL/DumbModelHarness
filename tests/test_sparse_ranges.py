@@ -150,6 +150,45 @@ class NativeSparseRangeTests(unittest.TestCase):
     def legal(self, f, rows=('setting = "새 값"','setting = "新值"')):
         return [dict(view=v,first=3,last=3,new_lines=[row]) for v,row in zip(f['view_ids'],rows)]
 
+    def test_add_before_and_after_retains_selected_rows_inside_owner_grants(self):
+        intent='Add # note before alpha row 101 and after beta row 301. Keep every existing byte.'
+        grants=[]; expected=dict(self.base.files)
+        for p,n,before in [('alpha.py',101,True),('beta.py',301,False)]:
+            physical=self.physical[p]
+            pos=sum(len(body)+len(end) for body,end in physical[:n-1])
+            body,end=physical[n-1]
+            if not before:
+                pos+=len(body)+len(end)
+            raw=self.contents[p]
+            grants.append(dict(path=p,start=pos,stop=pos,source_sha256=sha(raw),
+                               mode=self.modes[p],operation='insert',source_id='owner'))
+            expected[p]=w.FileEntry(raw[:pos]+b'# note'+end+raw[pos:],self.modes[p])
+        self.contract.write_text(json.dumps({'version':1,'intent':intent,
+            'scope':{'read_paths':self.paths,'edit_paths':self.edits,'edit_regions':grants},
+            'sources':[{'id':'owner','origin':'owner','text':intent}]}))
+        rc,f=self.frame();self.assertEqual(rc,0,f)
+        policy=f['messages'][0]['content']; source=f['messages'][1]['content']
+        self.assertIn('put its exact text last in new_lines',policy)
+        self.assertIn('to add after it, put its exact text first',policy)
+        # Each writable window's third relative row; copy from the actual issued display.
+        edits=[]
+        for v,before in zip(f['view_ids'],(True,False)):
+            row=source.split('['+v+' ',1)[1].splitlines()[3]
+            self.assertTrue(row.startswith('3|'))
+            original=row[2:]
+            edits.append(dict(view=v,first=3,last=3,
+                              new_lines=['# note',original] if before else [original,'# note']))
+        rc,r=self.propose(f,edits);self.assertEqual(rc,0,r)
+        self.assertEqual((r['status'],r['observed_checks'],r['original_written']),('unverified',0,False))
+        changed=w.apply_patch(self.base,r['diagnostic_patch'])
+        self.assertEqual(changed,w.Snapshot(expected,self.base.editable))
+        inverse=w.patch(changed,self.base)
+        self.assertEqual(sha(inverse.encode()),r['inverse_sha256'])
+        self.assertEqual(w.apply_patch(changed,inverse),self.base)
+        # Retaining the old row does not authorize the other side of its boundary.
+        self.deny(*self.propose(f,[dict(edits[0],new_lines=edits[0]['new_lines'][::-1]),edits[1]]))
+        self.unchanged()
+
     def test_actual_two_file_frame_reconstructs_bytes_and_roundtrip(self):
         rc,f=self.frame()
         self.assertEqual(rc,0,f)
