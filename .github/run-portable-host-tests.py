@@ -28,6 +28,10 @@ ROSTER = (
     'test_structured_policy.StructuredPolicyTests.test_impossible_fixed_json_file_refused_before_frame',
     'test_structured_policy.StructuredPolicyTests.test_feasible_fixed_json_batches_keep_exact_scope_and_replay',
     'test_structured_policy.StructuredPolicyTests.test_fixed_json_batch_exact_encoded_boundary',
+    'test_structured_policy.StructuredPolicyTests.test_impossible_fixed_nested_json_refused_before_frame',
+    'test_structured_policy.StructuredPolicyTests.test_fixed_nested_json_boundary_wide_and_split_replay',
+    'test_structured_policy.StructuredPolicyTests.test_nested_flexible_descendants_and_shrinking_rules_preserved',
+    'test_structured_policy.StructuredPolicyTests.test_nested_fixed_typed_empty_and_pending_intent_guard',
     'test_structured_policy.StructuredPolicyTests.test_required_integer_overflow_refused_before_model_frame',
     'test_structured_policy.StructuredPolicyTests.test_required_integer_boundaries_render_and_replay',
     'test_structured_policy.StructuredPolicyTests.test_integer_feasibility_uses_addressed_formats_and_preserves_unused_shapes',
@@ -158,7 +162,7 @@ def test_ids(group):
 def run_roster():
     loader = unittest.TestLoader()
     suite = loader.loadTestsFromNames(ROSTER)
-    if loader.errors or len(ROSTER) != 68 or len(set(ROSTER)) != 68:
+    if loader.errors or len(ROSTER) != 72 or len(set(ROSTER)) != 72:
         raise SystemExit("Invalid reviewed portable roster")
     if tuple(test_ids(suite)) != ROSTER:
         raise SystemExit("Portable test discovery did not match the exact reviewed roster")
