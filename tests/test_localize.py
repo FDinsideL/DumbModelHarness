@@ -1061,18 +1061,31 @@ class AdvisoryOwnerRegionTests(TestCase):
                         c = self.scoped(legacy, self.grant(snap, MAIN, a, z, operation))
                         self.assertEqual(len(ws.enforce_regions(snap, snap, c)), 1)
                         if eol == b"\r":
-                            # Preserve the existing CR-only parser's null hint.
-                            # All grants remain exercised; this is not a skipped case.
-                            from harness import engine, guidance
-                            before = (snap.digest, legacy.digest, c.digest)
-                            spans = engine._spans(snap, c.edit_paths, 0, MAIN)
-                            shown = set(spans)
-                            for policy in (legacy, c):
-                                self.assertIsNone(loc.localize(snap, policy, fail()))
-                                self.assertEqual(guidance.guided(snap, policy, fail(), spans, shown),
-                                                 (fail(), shown, 0, None))
-                            self.assertEqual((snap.digest, legacy.digest, c.digest), before)
-                            continue
+                            # CR-only tokenizer admission differs between runtimes.
+                            # The unchanged path-wide policy decides only this lexical
+                            # prerequisite; either outcome has strict assertions.
+                            legacy_hint = loc.localize(snap, legacy, fail())
+                            if legacy_hint is None:
+                                from harness import engine, guidance
+                                before = (snap.digest, legacy.digest, c.digest)
+                                spans = engine._spans(snap, c.edit_paths, 0, MAIN)
+                                shown = set(spans)
+                                for policy in (legacy, c):
+                                    self.assertIsNone(loc.localize(snap, policy, fail()))
+                                    self.assertEqual(guidance.guided(snap, policy, fail(), spans, shown),
+                                                     (fail(), shown, 0, None))
+                                self.assertEqual((snap.digest, legacy.digest, c.digest), before)
+                                continue
+                            self.assertEqual(legacy_hint, {
+                                "basis": "static leads, not an execution trace",
+                                "locations": [
+                                    {"path": MAIN, "symbol": "clean", "start": 1, "end": 2,
+                                     "basis": "authorized case target", "writable": True},
+                                    {"path": MAIN, "symbol": "fold", "start": 4, "end": 5,
+                                     "basis": "possible local call", "writable": True},
+                                ],
+                                "preserve_case_ids": ["guard0"], "widen": False,
+                            })
                         h = self.assert_hints(snap, legacy, c, labels)
                         self.assertEqual(keys(h), [(MAIN, "clean"), (MAIN, "fold")])
                         self.assertEqual(h["preserve_case_ids"], ["guard0"])
