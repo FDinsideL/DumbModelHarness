@@ -441,6 +441,151 @@ class StructuredPolicyTests(unittest.TestCase):
         self.assertEqual(len(expected),262144)
         self.assert_json_batch_replay(b,edits,{"p.json":expected})
 
+    def nested_json_batch(self,n,*,value="x"*4096,null_leaf=False,**kw):
+        b,edits=self.json_batch(n,value=value,**kw)
+        fields={"data":{"const":value}}
+        if null_leaf:
+            fields["static_nil"]="null"
+        b["policy"]["shapes"]["value"]={"object":{"box":{"object":fields}}}
+        for e in edits[:n]:
+            e["value"]={"box":{"data":value,**({"static_nil":None} if null_leaf else {})}}
+        return b,edits
+
+    @staticmethod
+    def nested_json_expected(b,edits):
+        # Build independent exact bytes for these fixtures (existing empty root
+        # or padding root), not via the renderer being tested.
+        def literal(v):
+            return json.dumps(v,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()
+        result={}
+        for file in b["policy"]["files"]:
+            raw=base64.b64decode(b["files"][file]["base64"])
+            pairs={r["path"][0]:e["value"] for r,e in zip(b["policy"]["rules"],edits)
+                   if r["file"]==file and r["op"]=="add"}
+            items=[literal(k)+ (b": " if raw==b"{}\n" else b":")+literal(v)
+                   for k,v in sorted(pairs.items())]
+            if raw==b"{}\n":
+                result[file]=b"{"+b", ".join(items)+b"}\n"
+            else:
+                for r,e in zip(b["policy"]["rules"],edits):
+                    if r["file"]==file and r["op"]=="replace":
+                        raw=raw.replace(b'"'+b"P"*10000+b'"',literal(e["value"]),1)
+                result[file]=raw[:-3]+b","+b",".join(items)+raw[-3:]
+        return result
+
+    def test_impossible_fixed_nested_json_refused_before_frame(self):
+        cases=[
+            (self.nested_json_batch(64)[0],"value byte budget exceeded"),
+            (self.nested_json_batch(64,null_leaf=True)[0],"value byte budget exceeded"),
+            (self.nested_json_batch(64,value="é"*2048)[0],"bounded bytes required"),
+            (self.nested_json_batch(63,value="x"*4068,padding=True)[0],"candidate byte budget exceeded"),
+            (self.nested_json_batch(64,value="x"*4068)[0],"bounded bytes required"),
+        ]
+        b,_=self.json_batch(65)
+        b["policy"]["shapes"]["empty"]={"object":{}}
+        b["policy"]["rules"][-1]["shape"]="empty"
+        cases.append((b,"candidate byte budget exceeded"))
+        # Fixed JSON file feasibility is independent of another flexible file
+        # or an unused general shape, in either rule order.
+        for reverse in (False,True):
+            b,_=self.nested_json_batch(64,other_flexible=True)
+            b["policy"]["shapes"]["unused"]="string"
+            if reverse:
+                b["policy"]["rules"].reverse()
+            cases.append((b,"value byte budget exceeded"))
+        pins={k:"0"*64 for k in ("base_digest","contract_digest","policy_digest")}
+        for i,(b,reason) in enumerate(cases):
+            before=copy.deepcopy(b)
+            for kind,extra in (("frame",{}),("propose",{**pins,"action":action(0)}),
+                               ("inspect",{**pins,"patch":""})):
+                with self.subTest(case=i,kind=kind):
+                    with self.assertRaises(ValueError) as err:
+                        run(kind,{**b,**extra})
+                    self.assertEqual(str(err.exception),reason)
+            self.assertEqual(b,before)
+        # Test the actual portable CLI on the nested generic-null case: no
+        # proposal frame must leak, and no source/runtime observation claimed.
+        b,reason=cases[1]
+        p=subprocess.run([sys.executable,"-B","-m","harness","portable","frame"],
+                         input=packed(b),env={**os.environ,"PYTHONPATH":"src"},cwd=ROOT,
+                         capture_output=True,timeout=8)
+        self.assertEqual(p.returncode,3,p.stdout[:200]+p.stderr)
+        self.assertEqual(p.stderr,b"")
+        self.assertEqual(json.loads(p.stdout),{"schema":1,"status":"unverified",
+                         "reason":reason,"original_written":False})
+
+    def test_fixed_nested_json_boundary_wide_and_split_replay(self):
+        b,edits=self.nested_json_batch(64,value="x"*4068)
+        self.assertEqual(len(self.nested_json_expected(b,edits)["p.json"]),262145)
+        with self.assertRaisesRegex(ValueError,"bounded bytes required"):
+            run("frame",b)
+        b["policy"]["shapes"]["short"]={"object":{"box":{"object":{"data":{"const":"y"*4067}}}}}
+        b["policy"]["rules"][-1]["shape"]="short"
+        edits[-1]["value"]={"box":{"data":"y"*4067}}
+        expected=self.nested_json_expected(b,edits)
+        self.assertEqual(len(expected["p.json"]),262144)
+        self.assert_json_batch_replay(b,edits,expected)
+        b,edits=self.nested_json_batch(64,split=True)
+        expected=self.nested_json_expected(b,edits)
+        self.assertEqual(list(map(len,expected.values())),[131969,131969])
+        self.assert_json_batch_replay(b,edits,expected)
+        # Wide closed objects below portable wire and renderer budgets, one
+        # file and split. Every 1057-node value is uniquely constrained.
+        names="0123456789abcdefghijklmnopqrstuv"
+        child={"object":{k:{"const":0} for k in names}}
+        value={k:{j:0 for j in names} for k in names}
+        for split,sizes in ((False,[152305]),(True,[76153,76153])):
+            b,edits=self.json_batch(24,value=0,split=split)
+            b["policy"]["shapes"]["value"]={"object":{k:copy.deepcopy(child) for k in names}}
+            for e in edits:
+                e["value"]=value
+            expected=self.nested_json_expected(b,edits)
+            self.assertEqual(list(map(len,expected.values())),sizes)
+            self.assert_json_batch_replay(b,edits,expected)
+
+    def test_nested_flexible_descendants_and_shrinking_rules_preserved(self):
+        for rescue,size in ((False,258082),(True,257955)):
+            if rescue:
+                b,edits=self.nested_json_batch(63,value="x"*4068,padding=True,rescue=True)
+            else:
+                b,edits=self.nested_json_batch(64,value="x"*4068)
+                b["policy"]["shapes"]["flex"]={"object":{"box":{"object":{"data":"string"}}}}
+                b["policy"]["rules"][-1]["shape"]="flex"
+                edits[-1]["value"]={"box":{"data":"short"}}
+            expected=self.nested_json_expected(b,edits)
+            self.assertEqual(len(expected["p.json"]),size)
+            self.assert_json_batch_replay(b,edits,expected)
+            b["policy"]["rules"].reverse();edits.reverse()
+            for i,e in enumerate(edits,1):
+                e["id"]=f"r{i}"
+            self.assert_json_batch_replay(b,edits,expected)
+
+    def test_nested_fixed_typed_empty_and_pending_intent_guard(self):
+        b,edits=self.json_batch(1,value=0)
+        b["policy"]["shapes"]["value"]={"object":{
+            "truth":{"const":True},"number":{"const":1},"nil":{"const":None},
+            "unicode":{"const":"é"},"empty":{"object":{}},
+            "nested":{"object":{"list_name":{"const":"line\n"},"type_null":"null"}}}}
+        edits[0]["value"]={"unicode":"é","truth":True,
+            "nested":{"type_null":None,"list_name":"line\n"},"nil":None,"number":1,"empty":{}}
+        expected=self.nested_json_expected(b,edits)
+        self.assertEqual(len(expected["p.json"]),121)
+        self.assert_json_batch_replay(b,edits,expected)
+        d=bound(b);bad=copy.deepcopy(edits);bad[0]["value"]["truth"]=1
+        with self.assertRaisesRegex(ValueError,"violates closed shape"):
+            run("propose",{**d,"action":{"action":"propose","edits":bad}})
+        with self.assertRaisesRegex(ValueError,"stale or missing"):
+            run("propose",{**d,"base_digest":"0"*64,"action":{"action":"propose","edits":edits}})
+        b,_=self.nested_json_batch(64)
+        b["contract"]["open_items"]=[{"id":"size","question":"May this exact owner policy be revised?",
+                                      "searched":["req"],"options":["Keep","Revise"],"material":True}]
+        before=copy.deepcopy(b);r=run("frame",b)
+        self.assertEqual(r["status"],"needs_decision")
+        self.assertEqual(r["reason"],"May this exact owner policy be revised? (Keep / Revise)")
+        self.assertTrue({"messages","candidate","diagnostic_patch","policy_receipt"}.isdisjoint(r))
+        self.assertFalse(r["original_written"]);self.assertFalse(r["project_execution"])
+        self.assertEqual(r["observed_checks"],0);self.assertEqual(b,before)
+
     def test_required_integer_overflow_refused_before_model_frame(self):
         def check(bundle, reason):
             before=copy.deepcopy(bundle)

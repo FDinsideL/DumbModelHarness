@@ -134,18 +134,40 @@ def compile_policy(policy, base):
     require(set(formats) == {r["file"] for r in rules}, "each policy file needs a rule")
     canonical = json.dumps(policy, sort_keys=True, ensure_ascii=True, separators=(",",":"), allow_nan=False).encode()
     require(len(canonical) <= 131072, "structured policy exceeds 128 KiB")
-    # Only complete JSON scalar-const files have a known exact render here.
-    # A flexible rule can shrink its file, so never test a fixed subset of it.
+    # Preview a complete JSON file only when every addressed rule is fixed.
+    # A flexible rule may shrink the file; never preview a partial subset.
+    missing = object()
+
+    def singleton(spec):
+        if spec == "null":
+            return None
+        if keys(spec, ("const",)):
+            return spec["const"]
+        if not keys(spec, ("object",)):
+            return missing
+        value = {}
+        for key, child in spec["object"].items():
+            v = singleton(child)
+            if v is missing:
+                return missing
+            value[key] = v
+        return value
+
     fixed = {f: [] for f, fmt in formats.items() if fmt == "json"}
+    resolved = {}
     for r in rules:
         f = r["file"]
         if f not in fixed:
             continue
-        spec = shapes[r["shape"]]
-        if keys(spec, ("const",)):
-            fixed[f].append((tuple(r["path"]), r["op"], spec["const"]))
-        else:
+        name = r["shape"]
+        if name not in resolved:
+            spec = shapes[name]
+            resolved[name] = singleton(spec) if type(spec) is dict else missing
+        value = resolved[name]
+        if value is missing:
             del fixed[f]
+        else:
+            fixed[f].append((tuple(r["path"]), r["op"], value))
     for f, edits in fixed.items():
         codec.render(base.files[f].data, formats[f], edits)
     return hashed(b"weak-harness-structured-policy-v1\0"+canonical), rules
