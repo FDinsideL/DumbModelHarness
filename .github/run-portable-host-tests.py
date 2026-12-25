@@ -25,6 +25,9 @@ ROSTER = (
     'test_structured_policy.StructuredPolicyTests.test_guards_and_v1_do_not_mix',
     'test_structured_policy.StructuredPolicyTests.test_infeasible_toml_contract_refused_before_model_frame',
     'test_structured_policy.StructuredPolicyTests.test_overlap_and_closed_policy',
+    'test_structured_policy.StructuredPolicyTests.test_required_integer_overflow_refused_before_model_frame',
+    'test_structured_policy.StructuredPolicyTests.test_required_integer_boundaries_render_and_replay',
+    'test_structured_policy.StructuredPolicyTests.test_integer_feasibility_uses_addressed_formats_and_preserves_unused_shapes',
     'test_structured_policy.StructuredPolicyTests.test_real_cli_json_and_toml',
     'test_structured_policy.StructuredPolicyTests.test_real_cli_toml_horizontal_table_whitespace',
     'test_structured_policy.StructuredPolicyTests.test_shape_metadata_closed_explicit_allowed',
@@ -137,7 +140,7 @@ def test_ids(group):
 def run_roster():
     loader = unittest.TestLoader()
     suite = loader.loadTestsFromNames(ROSTER)
-    if loader.errors or len(ROSTER) != 47 or len(set(ROSTER)) != 47:
+    if loader.errors or len(ROSTER) != 50 or len(set(ROSTER)) != 50:
         raise SystemExit("Invalid reviewed portable roster")
     if tuple(test_ids(suite)) != ROSTER:
         raise SystemExit("Portable test discovery did not match the exact reviewed roster")

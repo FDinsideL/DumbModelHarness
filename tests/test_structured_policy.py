@@ -315,6 +315,139 @@ class StructuredPolicyTests(unittest.TestCase):
             with self.subTest(empty_toml=label),self.assertRaisesRegex(ValueError,reason):
                 run("frame",bad)
 
+    def test_required_integer_overflow_refused_before_model_frame(self):
+        def check(bundle, reason):
+            before=copy.deepcopy(bundle)
+            # All paths compile the addressed policy before assembling or
+            # accepting a proposal. Fake pins ensure the feasibility error,
+            # rather than a later stale-digest or action/patch error, is seen.
+            pins={k:"0"*64 for k in ("base_digest","contract_digest","policy_digest")}
+            for kind,extra in (("frame",{}),("propose",{**pins,"action":action(0)}),
+                               ("inspect",{**pins,"patch":""})):
+                with self.subTest(kind=kind),self.assertRaisesRegex(ValueError,reason):
+                    run(kind,{**bundle,**extra})
+            p=subprocess.run([sys.executable,"-B","-m","harness","portable","frame"],
+                             input=packed(bundle),env={**os.environ,"PYTHONPATH":"src"},
+                             cwd=ROOT,capture_output=True,timeout=8)
+            self.assertEqual(p.returncode,3,p.stdout+p.stderr)
+            refusal=json.loads(p.stdout)
+            self.assertEqual(refusal["status"],"unverified")
+            self.assertIn(reason,refusal["reason"])
+            self.assertFalse(refusal["original_written"])
+            self.assertTrue({"messages","candidate","diagnostic_patch","policy_receipt"}.isdisjoint(refusal))
+            self.assertEqual(bundle,before)
+
+        for fmt,values,reason in (
+                ("toml",(-(1<<63)-1,1<<63),"TOML integer out of bounds"),
+                ("json",(-(1<<4096),1<<4096),"integer limit exceeded")):
+            for v in values:
+                for op in ("add","replace"):
+                    with self.subTest(fmt=fmt,sign=v>0,op=op):
+                        b=base(fmt);p=b["policy"]
+                        p["shapes"]["flag"]={"const":v}
+                        if op=="add":p["rules"][0].update(op="add",path=["prefs","extra"])
+                        check(b,reason)
+                if fmt=="json":
+                    with self.subTest(nested=True,sign=v>0):
+                        b=base();p=b["policy"]
+                        p["rules"][0].update(op="add",path=["prefs","extra"])
+                        p["shapes"]["flag"]={"object":{"nested":{"object":{"limit":{"const":v}}},"variable":"integer"}}
+                        check(b,reason)
+        # Same named JSON-valid / TOML-invalid shape must be checked separately
+        # for each addressed format, independent of rule ordering.
+        b=base();t=base("toml");p=b["policy"]
+        b["files"].update(t["files"])
+        for k in ("read_paths","edit_paths"):b["contract"]["scope"][k]+=["prefs.toml"]
+        p["files"].update(t["policy"]["files"])
+        p["shapes"]["flag"]={"const":1<<63}
+        p["rules"]+=t["policy"]["rules"]
+        for order in ("json first","toml first"):
+            with self.subTest(order=order):check(b,"TOML integer out of bounds")
+            p["rules"].reverse()
+
+    def test_required_integer_boundaries_render_and_replay(self):
+        def check(bundle,value,literal):
+            before=copy.deepcopy(bundle);initial=snapshot(bundle);d=bound(bundle)
+            rule=bundle["policy"]["rules"][0];path=rule["file"]
+            old=initial.files[path]
+            if rule["op"]=="replace":expected=old.data.replace(b"false",literal,1)
+            elif path.endswith(".json"):
+                expected=old.data.replace(b'false }',b'false, "extra": '+literal+b' }',1)
+            else:expected=old.data+b"extra = "+literal+b"\n"
+            r=run("propose",{**d,"action":action(value),"include_rollback":True})
+            candidate=ws.apply_patch(initial,r["diagnostic_patch"])
+            self.assertEqual(candidate.files[path],ws.FileEntry(expected,old.mode))
+            self.assertEqual(ws.apply_patch(candidate,r["rollback_patch"]),initial)
+            self.assertEqual(run("inspect",{**d,"patch":r["diagnostic_patch"]})["policy_receipt"],r["policy_receipt"])
+            self.assertTrue(r["policy_receipt"]["rollback_replay_verified"])
+            self.assertEqual(r["observed_checks"],0)
+            self.assertFalse(r["original_written"]);self.assertFalse(r["project_execution"])
+            self.assertEqual(bundle,before)
+
+        for fmt,values in (("toml",(-(1<<63),(1<<63)-1)),("json",(-((1<<4096)-1),(1<<4096)-1))):
+            for v in values:
+                for op in ("add","replace"):
+                    for exact in (True,False):
+                        with self.subTest(fmt=fmt,sign=v>0,op=op,exact=exact):
+                            b=base(fmt);p=b["policy"]
+                            p["shapes"]["flag"]={"const":v} if exact else "integer"
+                            if op=="add":p["rules"][0].update(op="add",path=["prefs","extra"])
+                            check(b,v,packed(v))
+        b=base();p=b["policy"];v=(1<<4096)-1
+        p["rules"][0].update(op="add",path=["prefs","extra"])
+        p["shapes"]["flag"]={"object":{"nested":{"object":{"limit":{"const":v}}},"variable":"integer"}}
+        value={"nested":{"limit":v},"variable":-1}
+        check(b,value,json.dumps(value,sort_keys=True,separators=(",",":")).encode())
+
+    def test_integer_feasibility_uses_addressed_formats_and_preserves_unused_shapes(self):
+        b=base();t=base("toml");p=b["policy"]
+        b["files"].update(t["files"])
+        for k in ("read_paths","edit_paths"):b["contract"]["scope"][k]+=["prefs.toml"]
+        p["files"].update(t["policy"]["files"])
+        v=1<<63
+        p["shapes"]["number"]={"const":v}
+        p["rules"][0]["shape"]="number"
+        p["rules"]+=t["policy"]["rules"]
+        initial=snapshot(b);small=run("frame",b)
+        # Grammar-valid but unused shapes are not render constraints. They still
+        # retain their exact policy identity, including nested constants.
+        p["shapes"].update(spare={"const":1<<4096},
+                           nested={"object":{"x":{"const":-(1<<4096)}}})
+        before=copy.deepcopy(b);full=run("frame",b)
+        self.assertEqual(full["messages"],small["messages"])
+        self.assertEqual(full["base"],small["base"])
+        self.assertEqual(full["contract"],small["contract"])
+        self.assertNotEqual(full["policy_digest"],small["policy_digest"])
+        canonical=json.dumps(p,sort_keys=True,ensure_ascii=True,separators=(",",":"),allow_nan=False).encode()
+        self.assertEqual(full["policy_digest"],hashlib.sha256(b"weak-harness-structured-policy-v1\0"+canonical).hexdigest())
+        d={**b,"base_digest":full["base"],"contract_digest":full["contract"],"policy_digest":full["policy_digest"]}
+        edits={"action":"propose","edits":[{"id":"r1","value":v},{"id":"r2","value":True}]}
+        with self.assertRaisesRegex(ValueError,"stale or missing"):
+            run("propose",{**d,"policy_digest":small["policy_digest"],"action":edits})
+        r=run("propose",{**d,"action":edits,"include_rollback":True})
+        candidate=ws.apply_patch(initial,r["diagnostic_patch"])
+        for path,literal in (("prefs.json",packed(v)),("prefs.toml",b"true")):
+            old=initial.files[path]
+            self.assertEqual(candidate.files[path],ws.FileEntry(old.data.replace(b"false",literal,1),old.mode))
+        self.assertEqual(ws.apply_patch(candidate,r["rollback_patch"]),initial)
+        self.assertEqual(run("inspect",{**d,"patch":r["diagnostic_patch"]})["policy_receipt"],r["policy_receipt"])
+        self.assertEqual(b,before)
+        for malformed in ("invalid-shape",{"const":[]},{"object":{"x":{"bad":True}}}):
+            broken=copy.deepcopy(b);broken["policy"]["shapes"]["spare"]=malformed
+            with self.subTest(malformed=malformed),self.assertRaises(ValueError):run("frame",broken)
+        # Conversely, a shared exact integer in both codecs' ranges is usable
+        # in both rules, with its original shape identity intact.
+        p["shapes"]["number"]={"const":(1<<63)-1}
+        p["rules"][1]["shape"]="number"
+        d=bound(b);value=(1<<63)-1
+        edits={"action":"propose","edits":[{"id":"r1","value":value},{"id":"r2","value":value}]}
+        r=run("propose",{**d,"action":edits,"include_rollback":True})
+        candidate=ws.apply_patch(initial,r["diagnostic_patch"])
+        for path in ("prefs.json","prefs.toml"):
+            old=initial.files[path]
+            self.assertEqual(candidate.files[path],ws.FileEntry(old.data.replace(b"false",packed(value),1),old.mode))
+        self.assertEqual(ws.apply_patch(candidate,r["rollback_patch"]),initial)
+
     def test_real_cli_toml_horizontal_table_whitespace(self):
         def cli(kind,b,rc=0):
             p=subprocess.run([sys.executable,"-B","-m","harness","portable",kind],input=packed(b),

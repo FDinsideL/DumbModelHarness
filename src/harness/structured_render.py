@@ -212,6 +212,13 @@ def _literal(v,fmt):
     return _dump(v, keys=True)
 
 
+def validate_integer_value(v: int, fmt: str):
+    """Check an exact integer against the same value/literal guards as render."""
+    _guard(v, 0, [0, 0])
+    if fmt == 'toml':
+        _literal(v, fmt)
+
+
 def render(raw: bytes, fmt: str, changes: list) -> bytes:
     s,tree,spans,groups=_parse(raw,fmt)
     if type(changes) is not list or not 1<=len(changes)<=MAX_EDITS: _fail('expected 1..128 edits')
