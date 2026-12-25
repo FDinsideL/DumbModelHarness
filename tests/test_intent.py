@@ -211,6 +211,146 @@ class TestOwnerIntent(unittest.TestCase):
                     self.assertEqual(call(spec,'--choose','opt0','--review','000')[0],3);continue
                 rc,r=call(spec);self.assertEqual(rc,3);self.assertNotIn('bundle',r)
 
+    @staticmethod
+    def decimal_draft(a='0.1',b='1.0',c='2.0',*,nested=False):
+        spec=spec_for('retry')
+        spec['witness']['input']={'invoice':{'lines':['RAW_A']}} if nested else {'amount':'RAW_A'}
+        for opt,marker in zip(spec['witness']['options'],('RAW_B','RAW_C')):
+            opt['expected']={'totals':[marker]} if nested else marker
+        return wire(spec).replace(b'"RAW_A"',a.encode()).replace(b'"RAW_B"',b.encode()).replace(b'"RAW_C"',c.encode())
+
+    @staticmethod
+    def decimal_example(a='0.1',b='1.0',*,nested=False):
+        data='{"invoice":{"lines":['+a+']}}' if nested else '{"amount":'+a+'}'
+        expected='{"totals":['+b+']}' if nested else b
+        return '{"input":'+data+',"expected":'+expected+'}'
+
+    def decimal_cli(self,raw,*args):
+        p=subprocess.run([sys.executable,'-B','-m','harness.intent',*args],input=raw,
+            env={**os.environ,'PYTHONPATH':str(ROOT/'src')},cwd=ROOT,capture_output=True,timeout=8)
+        self.assertEqual(p.stderr,b'')
+        return p.returncode,json.loads(p.stdout)
+
+    def test_material_decimal_precision_loss_refused_before_owner_ready(self):
+        raw=self.decimal_draft();seed=resolve(raw);grant=seed['options'][0]['scope_grant']
+        deep=self.decimal_draft(nested=True);deepseed=resolve(deep)
+        bad_input='0.100000000000000001';bad_expected='1.00000000000000001'
+        cases=[
+            (raw,{'owner_example':self.decimal_example(a=bad_input)}),
+            (raw,{'owner_example':self.decimal_example(b=bad_expected)}),
+            (raw,{'owner_example':self.decimal_example(a=bad_input),'approved_policy':grant}),
+            (raw,{'owner_example':self.decimal_example(b=bad_expected),'approved_policy':grant}),
+            (deep,{'owner_example':self.decimal_example(a=bad_input,nested=True),
+                   'approved_policy':deepseed['options'][0]['scope_grant']}),
+            (deep,{'owner_example':self.decimal_example(b=bad_expected,nested=True)}),
+            (self.decimal_draft(a=bad_input),{}),
+            (self.decimal_draft(b=bad_expected),{}),
+            (self.decimal_draft(a=bad_input),{'choose':'opt0','review':seed['review_digest']}),
+            (self.decimal_draft(b=bad_expected),{'owner_example':self.decimal_example(b=bad_expected),
+                 'approved_policy':grant}),
+            (self.decimal_draft(nested=True,b=bad_expected),{}),
+            (self.decimal_draft(a='0.0'),{'owner_example':self.decimal_example(a='1e-400'),
+                 'approved_policy':resolve(self.decimal_draft(a='0.0'))['options'][0]['scope_grant']}),
+            (self.decimal_draft(a='9007199254740993.0'),{}),
+        ]
+        for i,(r,kw) in enumerate(cases):
+            with self.subTest(case=i),self.assertRaisesRegex(ValueError,'material witness number'):
+                resolve(r,**kw)
+        for i in (2,3,4,8,9,11):
+            r,kw=cases[i];args=[]
+            for k,v in kw.items():args+=['--'+k.replace('_','-'),v]
+            rc,refused=self.decimal_cli(r,*args)
+            with self.subTest(cli_case=i):
+                self.assertEqual(rc,3,refused)
+                self.assertEqual((refused['status'],refused['owner_ready'],refused['original_written']),
+                                 ('unverified',False,False))
+                self.assertIn('material witness number',refused['reason'])
+                self.assertFalse({'frame','bundle','approval','options'} & refused.keys())
+
+    def test_material_decimal_equivalent_spellings_preserve_typed_approval(self):
+        raw=self.decimal_draft();seed=resolve(raw);grant=seed['options'][0]['scope_grant']
+        self.assertEqual(seed['review_digest'],digest('intent-witness-v1',json.loads(raw)))
+        # A value need not be an exactly representable binary fraction.
+        for a,b in (('0.1','1.0'),('0.10','1.00'),('1e-1','10e-1'),
+                    ('0.1000E+0','1.000e0')):
+            with self.subTest(input=a,expected=b):
+                self.assertEqual(resolve(self.decimal_draft(a,b)),seed)
+                ex='  '+self.decimal_example(a,b)+'  '
+                pending=resolve(raw,owner_example=ex)
+                self.assertEqual((pending['status'],pending['outcome_selected']),('needs_decision','opt0'))
+                ready=resolve(raw,owner_example=ex,approved_policy=grant)
+                self.assertTrue(ready['owner_ready']);self.assertFalse(ready['behavior_verified'])
+                self.assertEqual(ready['approval']['scope_grant'],grant)
+                self.assertEqual(canon(ready['witness']),canon({'input':{'amount':0.1},'expected':1.0}))
+                self.assertEqual([s['text'] for s in ready['bundle']['contract']['sources']
+                                  if s['id']=='explicit-example'],[ex])
+                self.assertEqual((ready['observed_checks'],ready['original_written']),(0,False))
+        for a,b in (('0.2','1.0'),('0.1','1.25')):
+            pending=resolve(raw,owner_example=self.decimal_example(a,b),approved_policy=grant)
+            self.assertEqual(pending['reason'],'owner_example_does_not_resolve_this_witness')
+            self.assertFalse({'frame','bundle','approval'} & pending.keys())
+        with self.assertRaisesRegex(ValueError,'stale review'):
+            resolve(self.decimal_draft(a='0.2'),choose='opt0',review=seed['review_digest'])
+        stale=resolve(self.decimal_draft(b='1.25'),owner_example=self.decimal_example(b='1.25'),
+                      approved_policy=grant)
+        self.assertEqual((stale['status'],stale['owner_ready']),('needs_decision',False))
+        for b,c in (('1.0','1'),('1','true')):
+            pending=resolve(self.decimal_draft(b=b,c=c))
+            self.assertEqual([canon(o['expected']) for o in pending['options']],[b.encode(),c.encode()])
+        with self.assertRaises(ValueError):resolve(self.decimal_draft(a='1e309'))
+        with self.assertRaises(ValueError):
+            resolve(raw,owner_example='{"input":{"amount":0.1,"amount":0.1},"expected":1.0}')
+
+    def test_material_decimal_extreme_signed_zero_and_nonzero_underflow(self):
+        from decimal import InvalidOperation,localcontext
+        plus=resolve(self.decimal_draft(a='0.0'))
+        minus=resolve(self.decimal_draft(a='-0.0'))
+        integral=resolve(self.decimal_draft(a='0'))
+        self.assertEqual(len({r['review_digest'] for r in (plus,minus,integral)}),3)
+        for token,ordinary,seed in (
+                ('0e999999999999999999999999','0.0',plus),
+                ('-0e-999999999999999999999999','-0.0',minus),
+                ('0.000E+999999999999999999999999','0.0',plus),
+                ('-0.000E-999999999999999999999999','-0.0',minus)):
+            with self.subTest(zero=token):
+                self.assertEqual(resolve(self.decimal_draft(a=token)),seed)
+                er=resolve(self.decimal_draft(a='0.0',b=ordinary))
+                self.assertEqual(resolve(self.decimal_draft(a='0.0',b=token)),er)
+                for a,b,raw,pending in ((token,'1.0',self.decimal_draft(a=ordinary),seed),
+                        ('0.0',token,self.decimal_draft(a='0.0',b=ordinary),er)):
+                    ex=self.decimal_example(a,b)
+                    ready=resolve(raw,owner_example=ex,approved_policy=pending['options'][0]['scope_grant'])
+                    self.assertTrue(ready['owner_ready']);self.assertFalse(ready['behavior_verified'])
+                    self.assertEqual([s['text'] for s in ready['bundle']['contract']['sources']
+                                      if s['id']=='explicit-example'],[ex])
+                    self.assertEqual(canon(ready['witness']),canon({'input':pending['input'],
+                                     'expected':pending['options'][0]['expected']}))
+        # Only the mathematically zero significand is exempt from the Decimal
+        # representation bound. Context precision/traps must not weaken checks.
+        with localcontext() as ctx:
+            ctx.prec=2;ctx.traps[InvalidOperation]=False
+            flags=dict(ctx.flags);traps=dict(ctx.traps)
+            for token,ordinary,seed in (
+                    ('1e-999999999999999999999999','0.0',plus),
+                    ('-1e-999999999999999999999999','-0.0',minus),
+                    ('0.001E-999999999999999999999999','0.0',plus),
+                    ('-0.001E-999999999999999999999999','-0.0',minus)):
+                with self.subTest(nonzero=token):
+                    for r,kw in ((self.decimal_draft(a=token),{}),
+                        (self.decimal_draft(a=ordinary),{'owner_example':self.decimal_example(a=token),
+                          'approved_policy':seed['options'][0]['scope_grant']}),
+                        (self.decimal_draft(b=token),{})):
+                        with self.assertRaisesRegex(ValueError,'material witness number'):
+                            resolve(r,**kw)
+            self.assertEqual(dict(ctx.flags),flags);self.assertEqual(dict(ctx.traps),traps)
+            self.assertEqual(resolve(self.decimal_draft(a='0.10')),resolve(self.decimal_draft()))
+        token='-0e-999999999999999999999999';ex=self.decimal_example(a=token)
+        rc,ready=self.decimal_cli(self.decimal_draft(a='-0.0'),'--owner-example',ex,
+                                  '--approved-policy',minus['options'][0]['scope_grant'])
+        self.assertEqual(rc,0,ready);self.assertTrue(ready['owner_ready'])
+        self.assertEqual([s['text'] for s in ready['bundle']['contract']['sources']
+                          if s['id']=='explicit-example'],[ex])
+
     def test_actual_selected_policy_public_static_proposal_not_behavior_pass(self):
         spec=spec_for('retry');raw=wire(spec);rd=resolve(raw)['review_digest']
         ready=resolve(raw,choose='opt0',review=rd);b=ready['bundle'];frame=portable('frame',wire(b))

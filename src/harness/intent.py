@@ -66,6 +66,55 @@ def bounded(value):
 
 def resolve(raw, *, choose=None, review=None, owner_example=None, approved_policy=None):
     spec=_strict(raw);bounded(spec)
+
+    def check_material_numbers(wire, doc, *, draft):
+        """The strict parse owns admission; inspect float spellings without changing its data."""
+        def values(tree):
+            if draft:
+                witness = tree["witness"]
+                return [witness["input"], *(o["expected"] for o in witness["options"])]
+            return [tree["input"], tree["expected"]]
+
+        def leaves(items):
+            pending = list(items)
+            while pending:
+                item = pending.pop()
+                if type(item) is dict:
+                    pending.extend(item.values())
+                elif type(item) is list:
+                    pending.extend(item)
+                else:
+                    yield item
+
+        # Integral, boolean and string witnesses use the existing exact
+        # parser alone. For a float, retain its original JSON token in a
+        # tuple (not a JSON array) in a second, already-validated parse.
+        if not any(type(item) is float for item in leaves(values(doc))):
+            return
+        spelled = json.loads(wire.decode("utf-8-sig"), parse_float=lambda token: (token,))
+        from decimal import Decimal, InvalidOperation, localcontext
+        with localcontext() as ctx:
+            ctx.traps[InvalidOperation] = True
+            for item in leaves(values(spelled)):
+                if type(item) is not tuple:
+                    continue
+                token = item[0]
+                emitted = json.dumps(float(token), allow_nan=False)
+                # A literal zero is exact for any exponent. Preserve the
+                # existing signed float spelling even if Decimal cannot
+                # represent that exponent; a rounded nonzero is not zero.
+                if emitted in ("0.0", "-0.0"):
+                    first = re.search(r"[1-9eE]", token)
+                    if first is None or first.group() in ("e", "E"):
+                        continue
+                try:
+                    exact = Decimal(token)
+                    rounded = Decimal(emitted)
+                except (InvalidOperation, ValueError, OverflowError) as exc:
+                    raise ValueError("material witness number outside exact decimal domain") from exc
+                check(exact.is_finite() and rounded.is_finite() and exact == rounded,
+                      "material witness number loses precision in canonical JSON")
+
     check(exact(spec,'version request files formats shapes groups assumptions witness') and
           type(spec['version']) is int and spec['version']==1, 'invalid intent draft fields/version')
     check(words(spec['request'],8192),'expected original owner text')
@@ -82,6 +131,7 @@ def resolve(raw, *, choose=None, review=None, owner_example=None, approved_polic
     check(all(exact(o,'id label expected groups') and ident(o['id']) and words(o['label'],256) and
               type(o['groups']) is list and 1<=len(o['groups'])<=32 and all(ident(g) and g in groups for g in o['groups']) and
               len(set(o['groups']))==len(o['groups']) and len(canon(o['expected']))<=DETAIL for o in choices),'invalid decision option')
+    check_material_numbers(raw, spec, draft=True)
     check(len({o['id'] for o in choices})==2 and len({o['label'] for o in choices})==2 and
           canon(choices[0]['expected'])!=canon(choices[1]['expected']),'outcomes must differ on the same input')
     check(set(groups)=={g for o in choices for g in o['groups']},'unreferenced proposal group')
@@ -153,6 +203,7 @@ def resolve(raw, *, choose=None, review=None, owner_example=None, approved_polic
         check(review is None and type(owner_example) is str and len(owner_example.encode())<=DETAIL*2+128,'invalid owner example')
         ex=_strict(owner_example.encode());bounded(ex)
         check(exact(ex,'input expected'),'owner example needs exact input and expected fields')
+        check_material_numbers(owner_example.encode(), ex, draft=False)
         matches=[o['id'] for o in choices if canon(ex['input'])==canon(w['input']) and canon(ex['expected'])==canon(o['expected'])]
         if not matches:
             preflight_fixed_choices()
