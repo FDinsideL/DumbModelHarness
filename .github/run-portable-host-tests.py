@@ -65,6 +65,9 @@ ROSTER = (
     'test_diff_packet.DirectDiffPacket.test_protected_current_input_refused_before_disclosure',
     'test_diff_packet.DirectDiffPacket.test_valid_initial_and_retained_frame_bytes_and_replay',
     'test_diff_packet.DirectDiffPacket.test_owner_regions_keep_current_authority_and_protection',
+    'test_diff_packet.StaticPublicCaseProjection.test_explicit_cases_fresh_retained_same_projection_and_exact_legacy_source',
+    'test_diff_packet.StaticPublicCaseProjection.test_no_case_legacy_frame_bytes_fresh_and_retained_both_routes',
+    'test_diff_packet.StaticPublicCaseProjection.test_case_stdout_counts_exact_frame_limit_both_routes_and_replay',
     'test_portable.UnsupportedHostTests.test_direct_identity_refuses_unsupported_platform_before_worker_import',
     'test_portable.UnsupportedHostTests.test_package_identity_refuses_unsupported_platform_before_worker_import',
 )
@@ -146,7 +149,7 @@ def test_ids(group):
 def run_roster():
     loader = unittest.TestLoader()
     suite = loader.loadTestsFromNames(ROSTER)
-    if loader.errors or len(ROSTER) != 56 or len(set(ROSTER)) != 56:
+    if loader.errors or len(ROSTER) != 59 or len(set(ROSTER)) != 59:
         raise SystemExit("Invalid reviewed portable roster")
     if tuple(test_ids(suite)) != ROSTER:
         raise SystemExit("Portable test discovery did not match the exact reviewed roster")
