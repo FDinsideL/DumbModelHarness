@@ -289,5 +289,103 @@ class PerformanceHelperTests(unittest.TestCase):
             self.assertEqual(paired_budget(vals, limit, planned_pairs=n)["verdict"], "UNKNOWN")
 
 
+    def assert_exact_paired_report(self, pairs, limit):
+        import json
+        import math
+        from fractions import Fraction
+
+        ratios = sorted(candidate / baseline for baseline, candidate in pairs)
+        n = len(ratios)
+        # Exact rational midpoint of the *validated binary64 ratios*, rounded
+        # once to binary64; never copy the production averaging formula.
+        if n % 2:
+            median = ratios[n // 2]
+        else:
+            median = float((Fraction(ratios[n // 2 - 1]) +
+                            Fraction(ratios[n // 2])) / 2)
+        # Independent exact binomial tail calculation: the largest order
+        # statistic count whose lower tail is at most 1/40.
+        k = max(i for i in range(1, n // 2 + 1)
+                if Fraction(sum(math.comb(n, j) for j in range(i)), 2**n)
+                <= Fraction(1, 40))
+        lo, hi = ratios[k - 1], ratios[n - k]
+        verdict = "PASS" if hi <= limit else ("FAIL" if lo > limit else "UNKNOWN")
+        result = paired_budget(pairs, limit, planned_pairs=n)
+        expected = {"verdict": verdict, "workload_median_ratio": median,
+                    "interval": [lo, hi], "max_ratio": limit, "pairs": n}
+        self.assertEqual(result, expected)
+        self.assertEqual(json.loads(json.dumps(result, allow_nan=False)), expected)
+
+    def test_even_median_finite_when_intermediate_sum_overflows(self):
+        import math
+        import sys
+
+        top = sys.float_info.max
+        below = math.nextafter(top, 0.0)
+        high = float.fromhex("0x1.0000000000000p+1023")
+        # The same finite midpoint defect must not alter PASS/FAIL/UNKNOWN,
+        # threshold order statistics, or strict JSON report serialization.
+        for ratios, limit in (
+                ([1e308] * 6, 1e308),
+                ([1e308] * 6, 9e307),
+                ([1e308, 1.5e308] * 3, 1.25e308),
+                ([top] * 6, top),
+                ([below, top] * 3, top),
+                ([top, 1.0, high, top, high, 2.0, high, top], high)):
+            with self.subTest(ratios=ratios, limit=limit):
+                self.assert_exact_paired_report([(1.0, r) for r in ratios], limit)
+        # Use different baselines and unsorted observations. Binary power-of-two
+        # scaling keeps the supplied finite sample values exactly representable.
+        self.assert_exact_paired_report(
+            [(0.5, top / 2), (0.25, below / 4)] * 5, top)
+
+    def test_median_preserves_ordinary_subnormal_and_odd_reports(self):
+        import math
+        import sys
+
+        tiny = math.ulp(0.0)
+        normal = sys.float_info.min
+        half_top = sys.float_info.max / 2
+        ordinary_next = math.nextafter(1.0, math.inf)
+        # A global half-before-add formula rounds subnormals incorrectly.
+        # Include both directions of round-to-nearest-even midpoint ties.
+        for ratios, limit in (
+                ([0.25, 2.5, 1.0, 1.5, 2.0, 1.0], 1.5),
+                ([0.25, 1.75, 2.0, 1.0, 3.5, 2.0, 4.0], 2.0),
+                ([ordinary_next, 1.0] * 3, ordinary_next),
+                ([tiny] * 6, tiny),
+                ([tiny, 2 * tiny] * 3, 2 * tiny),
+                ([2 * tiny, 3 * tiny] * 3, 3 * tiny),
+                ([tiny, 5 * tiny] * 3, 4 * tiny),
+                ([2 * tiny, tiny, tiny, 3 * tiny, tiny, 4 * tiny, tiny], tiny),
+                ([math.nextafter(normal, 0.0), normal] * 3, normal),
+                ([half_top] * 6, half_top),
+                ([math.nextafter(half_top, 0.0), half_top] * 3, half_top),
+                ([sys.float_info.max] * 7, sys.float_info.max)):
+            with self.subTest(ratios=ratios, limit=limit):
+                self.assert_exact_paired_report([(1.0, r) for r in ratios], limit)
+
+    def test_median_preserves_unknown_validation_reasons(self):
+        import math
+        import sys
+
+        tiny, top = math.ulp(0.0), sys.float_info.max
+        good = [(1.0, 1.0)] * 6
+        for pairs, limit, planned, reason in (
+                ([], None, 6, "no performance budget specified"),
+                (good[:-1], 1.0, 6, "insufficient or incomplete planned pairs"),
+                (good, 1.0, 6.0, "insufficient or incomplete planned pairs"),
+                (good, True, 6, "invalid budget ratio"),
+                (good, float("inf"), 6, "invalid budget ratio"),
+                ([(0.0, 1.0)] * 6, 1.0, 6, "invalid sample"),
+                ([(1.0, float("nan"))] * 6, 1.0, 6, "invalid sample"),
+                ([(True, 1.0)] * 6, 1.0, 6, "invalid sample"),
+                ([(1.0, 1.0, 1.0)] * 6, 1.0, 6, "invalid sample"),
+                ([(tiny, top)] * 6, 1.0, 6, "invalid measured ratio"),
+                ([(top, tiny)] * 6, 1.0, 6, "invalid measured ratio")):
+            with self.subTest(limit=limit, planned=planned, reason=reason):
+                self.assertEqual(paired_budget(pairs, limit, planned_pairs=planned),
+                                 {"verdict": "UNKNOWN", "reason": reason})
+
 if __name__ == "__main__":
     unittest.main()
