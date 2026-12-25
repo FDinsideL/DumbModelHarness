@@ -46,6 +46,113 @@ class ContextTests(unittest.TestCase):
         for p in ("bad","readonly.py","../a.py"):
             with self.assertRaises(ValueError):af.file_anchor_facts(s,p,"other","after")
 
+    def test_overlap_count_against_position_oracle(self):
+        from itertools import product
+
+        def check(data, old):
+            count = sum(data.startswith(old, i) for i in range(len(data)))
+            reason = "anchor_ambiguous" if count > 1 else "anchor_unique" if count else "anchor_not_found"
+            new = b"b" if old != b"b" else b"x"
+            expected = {"reason": reason, "count": count}
+            if not count:
+                expected["replacement_present"] = new in data
+            self.assertEqual(af.anchor_facts(data, old, new), expected)
+            self.assertEqual(af.anchor_facts(data, old, old),
+                             {"reason": "anchor_no_change", "count": count})
+
+        for size in range(6):
+            for seq in product(b"ab", repeat=size):
+                for length in range(1, 5):
+                    for key in product(b"ab", repeat=length):
+                        check(bytes(seq), bytes(key))
+        # Broken periodic runs exercise fallback through multiple prefix lengths,
+        # with overlapping, disjoint and near-matches before/after the break.
+        for unit in (b"a", b"aba", b"aabaab", b"\x00\xffa\xff", b"abacaba"):
+            for size in (31, 32, 33, 64, 97):
+                old = (unit * size)[:size]
+                run = unit * (size * 2)
+                check(old + b"!" + run + b"!" + old[:-1] + b"!" + run + old, old)
+
+    def test_dense_long_anchor_does_not_repeat_full_search_per_hit(self):
+        import sys
+        source = b"ab" * 8192
+        old = source[:len(source) // 2]
+        searches = 0
+
+        def count_calls(frame, event, method):
+            nonlocal searches
+            if (event == "c_call" and getattr(method, "__self__", None) is source
+                    and method.__name__ == "find"):
+                searches += 1
+
+        # Count full-needle search calls instead of timing a loaded CI machine.
+        previous = sys.getprofile()
+        try:
+            sys.setprofile(count_calls)
+            facts = af.anchor_facts(source, old, b"x")
+        finally:
+            sys.setprofile(previous)
+        self.assertEqual(facts, {"reason": "anchor_ambiguous", "count": 4097})
+        self.assertLessEqual(searches, 64)  # Old loop: one per hit plus a miss.
+
+    def test_sparse_long_anchor_does_not_scan_unrelated_tail(self):
+        import sys
+        cases = (
+            (b" " * 34 + b"def process(value):\n    return value + 1\n" * 6000, b" " * 33, 2),
+            (b"a" * 101 + b"b" * (262144 - 101), b"a" * 100, 2),
+            (b"b" * (262144 - 65537) + b"a" * 65537, b"a" * 65536, 2),
+            (b"a" * 1100 + b"b" * (262144 - 1100), b"a" * 100, 1001),
+        )
+
+        for source, old, count in cases:
+            work = 0
+            def trace(frame, event, arg):
+                nonlocal work
+                if frame.f_globals is af.__dict__:
+                    if event == "line":
+                        work += 1
+                    return trace
+
+            # Measure Python work, not elapsed time: a tiny overlap cluster
+            # must not cause a full-file byte-by-byte scan or prefix table.
+            previous = sys.gettrace()
+            try:
+                sys.settrace(trace)
+                facts = af.anchor_facts(source, old, b"x")
+            finally:
+                sys.settrace(previous)
+            self.assertEqual(facts, {"reason": "anchor_ambiguous", "count": count})
+            self.assertLess(work, 1024)
+
+    def test_writable_anchor_exact_byte_limits_and_argument_types(self):
+        s = snapshot({"a.py": "ab" * 131072, "other.py": "do not read"})
+        check = lambda old, new: af.file_anchor_facts(s, "a.py", old, new)
+        self.assertEqual(check("ab" * 65536, "x"), {"reason": "anchor_ambiguous", "count": 65537})
+        self.assertEqual(check("ab" * 131072, ""), {"reason": "anchor_unique", "count": 1})
+        with self.assertRaisesRegex(ValueError, "action byte limit"):
+            check("é" * 131073, "")
+        with self.assertRaisesRegex(ValueError, "action byte limit"):
+            check("ab", "é" * 131073)
+        class ByteSubclass(bytes):
+            pass
+        class StrSubclass(str):
+            pass
+        for args in ((ByteSubclass(b"a"), b"a", b"b"),
+                     (b"a", ByteSubclass(b"a"), b"b"),
+                     (b"a", b"a", ByteSubclass(b"b")),
+                     (bytearray(b"a"), b"a", b"b"), (b"a", b"", b"b"),
+                     (b"a", bytearray(b"a"), b"b"), (b"a", b"a", "b")):
+            with self.assertRaises(ValueError):
+                af.anchor_facts(*args)
+        with self.assertRaisesRegex(ValueError, "not a granted writable file"):
+            af.file_anchor_facts(s, "other.py", "do not read", "")
+        with self.assertRaisesRegex(ValueError, "expected literal text"):
+            check(b"ab", "x")
+        with self.assertRaisesRegex(ValueError, "expected literal text"):
+            check(StrSubclass("ab"), "x")
+        with self.assertRaisesRegex(ValueError, "not a granted writable file"):
+            af.file_anchor_facts(s, StrSubclass("a.py"), "ab", "x")
+
     def test_native_anchor_explains_only_current_issued_span(self):
         from test_anchors import edit, fixture
         tree, spans=fixture(b"ready = True\n")
