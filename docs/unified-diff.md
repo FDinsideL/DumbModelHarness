@@ -33,6 +33,16 @@ weak-harness inspect --repo examples/csvjson/project \
   --patch "$NEW_EXTERNAL_OUT/diagnostic-unverified.diff"
 ```
 
+If an owner-granted read-only sibling is useful, repeat `--context-file guide.md`
+on both `diff-frame` and `import-diff` in the same order. Only paths in the
+contract's read scope and outside its edit scope can be selected this way.
+The frame includes their complete supported UTF-8 bytes, exact path, mode and
+hash, with an explicit read-only label; the context selection and bytes are
+bound by the frame digest. No context is opened automatically, and only the
+separately selected writable `--file` paths can appear in the diff. The existing
+8-file, 32 KiB source and 64 KiB prompt limits count both selections together.
+Omitting context preserves the existing frame format and binding.
+
 Both import and inspection are static and remain **unverified**. The historical
 follow-up used `check --python-wasi` with a qualified runtime to measure behavior;
 that follow-up is disabled by the current security hold. Do not run it or replace

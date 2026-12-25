@@ -102,6 +102,9 @@ ROSTER = (
     'test_diff_packet.DirectDiffPacket.test_protected_current_input_refused_before_disclosure',
     'test_diff_packet.DirectDiffPacket.test_valid_initial_and_retained_frame_bytes_and_replay',
     'test_diff_packet.DirectDiffPacket.test_owner_regions_keep_current_authority_and_protection',
+    'test_diff_packet.ExplicitReadOnlyContext.test_explicit_context_frame_and_retained_cumulative',
+    'test_diff_packet.ExplicitReadOnlyContext.test_context_selection_pin_and_edit_scope',
+    'test_diff_packet.ExplicitReadOnlyContext.test_combined_context_existing_exact_caps',
     'test_diff_packet.StaticPublicCaseProjection.test_explicit_cases_fresh_retained_same_projection_and_exact_legacy_source',
     'test_diff_packet.StaticPublicCaseProjection.test_no_case_legacy_frame_bytes_fresh_and_retained_both_routes',
     'test_diff_packet.StaticPublicCaseProjection.test_case_stdout_counts_exact_frame_limit_both_routes_and_replay',
@@ -186,7 +189,7 @@ def test_ids(group):
 def run_roster():
     loader = unittest.TestLoader()
     suite = loader.loadTestsFromNames(ROSTER)
-    if loader.errors or len(ROSTER) != 96 or len(set(ROSTER)) != 96:
+    if loader.errors or len(ROSTER) != 99 or len(set(ROSTER)) != 99:
         raise SystemExit("Invalid reviewed portable roster")
     if tuple(test_ids(suite)) != ROSTER:
         raise SystemExit("Portable test discovery did not match the exact reviewed roster")
