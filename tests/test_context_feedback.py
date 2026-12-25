@@ -282,3 +282,198 @@ class LoopTests(unittest.TestCase):
         key=fn("digest",["a"],"evidence",("anchored",True))
         for other in (fn("other",["a"],"evidence",("anchored",True)),fn("digest",["b"],"evidence",("anchored",True)),fn("digest",["a"],"new",("anchored",True)),fn("digest",["a"],"evidence",("anchored",False))):
             self.assertNotEqual(key,other)
+
+
+class NoObservedEffectTests(unittest.TestCase):
+    """Only in-memory source and scripted verified observations, never subject execution."""
+    def setUp(self):
+        from harness.contract import Contract, Case
+        self.contract = Contract.from_request("Change two values; preserve existing behavior.",
+                    read_paths=("toy.py", "notes.txt"), edit_paths=("toy.py",)).revise(cases=(
+                    Case("a", "change", ("python", "toy.py"), "request", stdin="a", stdout="A", exit_code=0),
+                    Case("b", "change", ("python", "toy.py"), "request", stdin="b", stdout="B", exit_code=0),
+                    Case("p", "preserve", ("python", "toy.py"), "request", stdin="p", stdout="P", exit_code=0)))
+        self.base = snapshot({"toy.py":"n=0\n", "notes.txt":"READ-ONLY-NOT-DISCLOSED\n"})
+        from harness import verify
+        class Samples:
+            def run(self, tree, case, env, *, fresh):
+                assert fresh and env == "synthetic"
+                n = int(tree.files["toy.py"].data.decode().split("=")[1])
+                if case.kind == "preserve": out = b"regressed" if n == 6 else b"P"
+                elif n == 4 or (n in (2,3,5) and case.id == "a"): out = case.stdout.encode()
+                else: out = b"different failure" if n == 5 else b"missing"
+                return verify.Observation(0,out,b"other stream" if n == 8 and case.kind == "preserve" else b"")
+        self.runner = Samples()
+        self.reference = verify.baseline(self.base,self.contract,"synthetic",self.runner)
+
+    def tree(self,n):
+        if n == 0: return self.base
+        return ws.edit_exact(self.base,"toy.py",self.base.files["toy.py"].digest,b"n=0\n",f"n={n}\n".encode())
+
+    def review(self,n):
+        from harness import verify
+        return verify.verify(self.base,self.tree(n),self.contract,"synthetic",self.runner)
+
+    def feedback(self,n=1,current=0,*,contract=None,env="synthetic",reference=None,retained=None,attempt=None,action=None):
+        return af.no_effect_feedback(self.base,self.tree(current),self.tree(n),contract or self.contract,env,
+             self.reference if reference is None else reference,
+             (self.reference if current == 0 else self.review(current)) if retained is None else retained,
+             self.review(n) if attempt is None else attempt,action)
+
+    def test_exact_no_effect_retains_only_preservation_clean_checkpoint(self):
+        v = self.feedback()
+        self.assertEqual((v["reason"],v["same_required_observations"],v["change_passed"],v["preserve_passed"],v["previous_proposal_not_applied"]),
+                         ("no_observed_effect",3,[0,2],[1,1],True))
+        v = self.feedback(3,2)
+        self.assertEqual((v["change_passed"],v["preserve_passed"]),([1,2],[1,1]))
+        for n,current in ((2,0),(5,2),(4,0),(6,0),(0,2),(2,2)):
+            with self.subTest(n=n,current=current): self.assertIsNone(self.feedback(n,current))
+        self.assertEqual(self.base.files["toy.py"].data,b"n=0\n")
+
+    def test_refuses_unknown_stale_incomplete_fuel_and_malformed_observations(self):
+        from dataclasses import replace
+        actual=self.review(1); row=actual.cases[0]
+        for report in (replace(actual,status="unverified",verdict="UNKNOWN"),
+                       replace(actual,binding=self.reference.binding),
+                       replace(actual,cases=actual.cases[:-1]),
+                       replace(actual,cases=actual.cases[::-1]),
+                       replace(actual,cases=(row,row,*actual.cases[2:])),
+                       replace(actual,cases=(replace(row,verdict="UNKNOWN"),*actual.cases[1:])),
+                       replace(actual,cases=(replace(row,candidate_observation=""),*actual.cases[1:])),
+                       replace(actual,cases=(replace(row,base_observation="0"*64),*actual.cases[1:])),
+                       replace(actual,cases=(replace(row,reference_facets_digest="1"*64),*actual.cases[1:])),
+                       replace(actual,cases=(replace(row,required=1),*actual.cases[1:])),
+                       replace(actual,cases=(replace(row,compared_facets=()),*actual.cases[1:])),
+                       replace(actual,cases=(replace(row,guest_fuel={}),*actual.cases[1:]))):
+            self.assertIsNone(self.feedback(attempt=report))
+        fuel=self.contract.revise(cases=(*self.contract.cases[:2],replace(self.contract.cases[2],guest_fuel_cap=100)))
+        self.assertIsNone(self.feedback(contract=fuel))
+        self.assertIsNone(self.feedback(env="stale"))
+        self.assertIsNone(self.feedback(retained=self.review(1)))
+        self.assertIsNone(self.feedback(reference=actual))
+
+    def test_rejected_edit_preview_is_utf8_data_with_strict_budget(self):
+        import json
+        j=lambda v:json.dumps(v,ensure_ascii=False,allow_nan=False,sort_keys=True,separators=(",", ":")).encode()
+        witness={"id":"a","kind":"change","expected":"A","actual":"missing"}
+        clip={"action":"propose","edits":[{"span":"v0:s1","old":"한"*30,"new":"雪"*30}]}
+        v=self.feedback(action=clip);p=v["rejected_edit_preview"]
+        self.assertEqual(p,{"span":"v0:s1","old":"한"*21,"new":"雪"*21,"clipped":True})
+        esc={"action":"propose","edits":[{"span":"v0:s1","old":"\\"*64,"new":"\t"*64}]}
+        for result in (v,self.feedback(action=esc),self.feedback()):
+            self.assertLessEqual(len(j(result)),af.MAX_NO_EFFECT_FEEDBACK)
+            self.assertLessEqual(len(j({"check":witness,"action_feedback":result}))-len(j(witness)),512)
+        self.assertNotIn("rejected_edit_preview",self.feedback(action=esc))
+        malformed={"action":"propose","edits":[{"span":"v0:s1","new":"\ud800"}]}
+        self.assertNotIn("rejected_edit_preview",self.feedback(action=malformed))
+        self.assertNotIn("READ-ONLY",j(v).decode())
+
+    @staticmethod
+    def script(*items):
+        import json
+        class Script:
+            def __init__(self): self.items=iter(items);self.frames=[]
+            def count_input(self,frame,**kw): return 100
+            def generate(self,frame,*args,**kw):
+                self.frames.append(json.loads(frame._working))
+                n,key=next(self.items)
+                return model.Generation(model.parse_action(json.dumps({"action":"propose","edits":[{"span":key,"replacement":f"n={n}\n"}]})),model.Usage(source="synthetic"),"stop")
+        return Script()
+
+    def test_opt_in_loop_retains_base_then_partial_checkpoint_and_delivers_only_after_replay(self):
+        script=self.script((1,"v0:s1"),(2,"v0:s1"),(3,"v1:s1"),(4,"v1:s1"))
+        result=engine.run(self.base,self.contract,"synthetic",self.runner,script,engine.Limits(candidates=4),retain_no_effect=True)
+        self.assertEqual((result["reason"],result["calls"],result["original_written"]),("fresh_patch_replay",4,False))
+        self.assertEqual(ws.apply_patch(self.base,result["patch"]),self.tree(4))
+        self.assertEqual(ws.apply_patch(self.tree(4),ws.patch(self.tree(4),self.base)),self.base)
+        for i,n,version in ((1,0,0),(3,2,1)):
+            frame=script.frames[i];self.assertIn(f"n={n}\n",frame["spans"][f"v{version}:s1"])
+            self.assertEqual(frame["witness"]["action_feedback"]["reason"],"no_observed_effect")
+            self.assertEqual(result["attempts"][i-1]["retained_candidate"],self.tree(n).digest)
+            self.assertNotIn("READ-ONLY-NOT-DISCLOSED",str(frame))
+
+    def test_opt_in_no_effect_bounded_stop_and_legacy_views_unchanged(self):
+        for items,limits,reason,calls in (((1,0),engine.Limits(candidates=1),"budget_exhausted",1),
+                                         ((1,7),engine.Limits(candidates=3),"stalled_no_observed_effect",2),
+                                         ((1,1),engine.Limits(candidates=3),"repeated_candidate",2)):
+            script=self.script(*((n,"v0:s1") for n in items))
+            result=engine.run(self.base,self.contract,"synthetic",self.runner,script,limits,retain_no_effect=True)
+            self.assertEqual((result["reason"],result["calls"],result["original_written"]),(reason,calls,False))
+            self.assertNotIn("patch",result)
+        legacy=self.script((1,"v0:s1"),(4,"v1:s1"))
+        result=engine.run(self.base,self.contract,"synthetic",self.runner,legacy)
+        self.assertEqual(result["reason"],"fresh_patch_replay")
+        self.assertIn("n=1\n",legacy.frames[1]["spans"]["v1:s1"])
+        self.assertNotIn("action_feedback",legacy.frames[1]["witness"])
+
+    def test_phase_specific_preservation_requires_exact_full_or_selected_candidate_facets(self):
+        from dataclasses import replace
+        from harness import verify
+        original_case = self.contract.cases[2]
+        variants = ((original_case,("exit_code","stdout"),("exit_code","stdout","stderr")),
+                    (replace(original_case,stdout=None,exit_code=None),(),("exit_code","stdout","stderr")),
+                    (replace(original_case,stdout=None,exit_code=None,capture=("stdout",)),("stdout",),("stdout",)))
+        for preserve,baseline_fields,final_fields in variants:
+            with self.subTest(capture=preserve.capture,baseline=baseline_fields):
+                contract=self.contract.revise(cases=(*self.contract.cases[:2],preserve))
+                if preserve.capture:
+                    self.runner.preservation_functions=False
+                    self.runner.preservation_keys={preserve.id:verify.captured_key(self.runner,self.base,preserve,"synthetic",functions=False)}
+                reference=verify.baseline(self.base,contract,"synthetic",self.runner)
+                attempt=verify.verify(self.base,self.tree(1),contract,"synthetic",self.runner)
+                self.assertEqual((reference.cases[2].compared_facets,attempt.cases[2].compared_facets),(baseline_fields,final_fields))
+                self.assertEqual((reference.cases[2].verdict,attempt.cases[2].verdict),("PASS","PASS"))
+                def matched(candidate,report,ref=reference):
+                    return af.no_effect_feedback(self.base,self.base,candidate,contract,"synthetic",ref,ref,report)
+                self.assertEqual(matched(self.tree(1),attempt)["preserve_passed"],[1,1])
+                # A partial final preservation roster is not sufficient, even
+                # with artificially retained matching fingerprints/verdicts.
+                bad=replace(attempt,cases=(*attempt.cases[:2],replace(attempt.cases[2],compared_facets=final_fields[:-1])))
+                self.assertIsNone(matched(self.tree(1),bad))
+                fake_ref=replace(reference,cases=(*reference.cases[:2],replace(reference.cases[2],compared_facets=("stderr",))))
+                self.assertIsNone(matched(self.tree(1),attempt,fake_ref))
+                regressed=verify.verify(self.base,self.tree(6),contract,"synthetic",self.runner)
+                self.assertEqual(regressed.cases[2].verdict,"FAIL")
+                self.assertIsNone(matched(self.tree(6),regressed))
+                different=verify.verify(self.base,self.tree(8),contract,"synthetic",self.runner)
+                if preserve.capture:
+                    # The owner-selected stdout check still passes, but the
+                    # *full* observation fingerprint differs: no-effect cannot claim equality.
+                    self.assertEqual(different.cases[2].verdict,"PASS")
+                self.assertIsNone(matched(self.tree(8),different))
+        actual=self.review(1)
+        missing_change_prefix=replace(actual,cases=(replace(actual.cases[0],compared_facets=("stdout",)),*actual.cases[1:]))
+        self.assertIsNone(self.feedback(attempt=missing_change_prefix))
+
+    def test_legacy_necessary_intermediate_edit_remains_available(self):
+        from harness import verify
+        import json
+        final=b"n=4\nhelper=1\n"
+        class StagedSamples:
+            def run(self,tree,case,env,*,fresh):
+                assert fresh and env == "synthetic"
+                data=tree.files["toy.py"].data
+                out=b"P" if case.kind=="preserve" else case.stdout.encode() if data==final else b"missing"
+                return verify.Observation(0,out,b"")
+        class Script:
+            def __init__(self,*edits):self.edits=iter(edits);self.frames=[]
+            def count_input(self,frame,**kw):return 100
+            def generate(self,frame,*args,**kw):
+                self.frames.append(json.loads(frame._working));view,old,new=next(self.edits)
+                action={"action":"propose","edits":[{"span":view,"old":old,"new":new}]}
+                return model.Generation(anchors.parse_action(json.dumps(action)),model.Usage(source="synthetic"),"stop")
+        first=("v0:s1","n=0","n=0\nhelper=1")
+        # Legacy/default workflow permits a necessary intermediate whose behavior
+        # changes only after a later edit. Opt-in no-effect retention requires
+        # rebuilding such source in the next already-budgeted edit, if feasible.
+        legacy=Script(first,("v1:s1","n=0\nhelper=1","n=4\nhelper=1"))
+        combined=Script(first,("v0:s1","n=0","n=4\nhelper=1"))
+        for adapter,enabled in ((legacy,False),(combined,True)):
+            with self.subTest(enabled=enabled):
+                result=engine.run(self.base,self.contract,"synthetic",StagedSamples(),adapter,engine.Limits(candidates=2),anchored=True,retain_no_effect=enabled)
+                self.assertEqual((result["reason"],result["calls"],result["original_written"]),("fresh_patch_replay",2,False))
+                self.assertEqual(ws.apply_patch(self.base,result["patch"]).files["toy.py"].data,final)
+                source=adapter.frames[1]["spans"]["v0:s1" if enabled else "v1:s1"]
+                self.assertEqual("helper=1" in source,not enabled)
+                if enabled:self.assertEqual(adapter.frames[1]["witness"]["action_feedback"]["reason"],"no_observed_effect")
+        self.assertEqual(self.base.files["toy.py"].data,b"n=0\n")

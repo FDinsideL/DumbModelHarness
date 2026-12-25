@@ -528,7 +528,8 @@ class _DeadlineRunner:
         return result
 
 
-def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=False, syntax_inspector=None, function_leads=False,line_ranges=False,unified_diffs=False):
+def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=False, syntax_inspector=None, function_leads=False,line_ranges=False,unified_diffs=False,retain_no_effect=False):
+    if type(retain_no_effect) is not bool:raise ValueError("invalid retain_no_effect flag")
     if type(unified_diffs) is not bool:raise ValueError("invalid unified diffs flag")
     if type(line_ranges) is not bool or (line_ranges and not anchored):raise ValueError("line ranges require anchored mode")
     if min(limits.calls,limits.candidates,limits.tokens,limits.output,limits.seconds) <= 0 or limits.reads < 0 or type(limits.find_bytes) is not int or limits.find_bytes < 0:
@@ -542,6 +543,7 @@ def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=
     if adapter is None:
         return _answer("unverified", "no_explicit_model_adapter", base, contract, env)
     current = base
+    retained_review, no_effect_at = reference, None
     tested = {base.digest}
     version = 0
     shown, witnesses, journal = set(), {}, []
@@ -735,6 +737,17 @@ def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=
         row = next((r for r in failed if r["kind"] == "preserve"), None)
         feedback = None
         evidence = _obligation_signal(compact(row or info.get("first_difference")),info) or {"status":"required check failed"}
+        if retain_no_effect:
+            signal = af.no_effect_feedback(base,current,candidate,contract,env,reference,retained_review,verdict,a)
+            if signal is not None:
+                log.update(no_observed_effect=True,rejected_candidate=candidate.digest,retained_candidate=current.digest)
+                if no_effect_at == current.digest:
+                    return finish("no_verified_patch","stalled_no_observed_effect",retained_candidate=current.digest,verification=info)
+                no_effect_at = current.digest
+                feedback = signal
+                # The attempt already consumed its normal call/candidate budget.
+                # Keep exact current source, version and disclosed IDs; no edit is promoted.
+                continue
         fingerprint = json.dumps(evidence, sort_keys=True, separators=(",", ":"), allow_nan=False)
         passed = {row["id"] for row in info.get("cases",[]) if row["verdict"]=="PASS" and row["required"]}
         if passed - previous_passes:
@@ -744,6 +757,8 @@ def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=
         if witnesses[fingerprint] >= 2 and widened:
             return finish("no_verified_patch","stalled_same_witness",verification=info)
         current, version, shown = candidate, version+1, set()
+        if retain_no_effect:
+            retained_review, no_effect_at = verdict, None
         if witnesses[fingerprint] >= 2:
             widened = True
             next_spans = list(_spans(current,contract.edit_paths,version,first))[:2]

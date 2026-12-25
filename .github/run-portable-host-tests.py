@@ -75,6 +75,13 @@ ROSTER = (
     'test_workspace.PortableWorkspaceTests.test_unsupported_live_capture_does_not_disable_core_or_open_paths',
     'test_regions_diagnostics.RegionDiagnosticTests.test_multiline_heads_at_generated_later_span_start',
     'test_regions_diagnostics.RegionDiagnosticTests.test_multiline_heads_require_exact_physical_seams',
+    'test_context_feedback.NoObservedEffectTests.test_exact_no_effect_retains_only_preservation_clean_checkpoint',
+    'test_context_feedback.NoObservedEffectTests.test_refuses_unknown_stale_incomplete_fuel_and_malformed_observations',
+    'test_context_feedback.NoObservedEffectTests.test_rejected_edit_preview_is_utf8_data_with_strict_budget',
+    'test_context_feedback.NoObservedEffectTests.test_opt_in_loop_retains_base_then_partial_checkpoint_and_delivers_only_after_replay',
+    'test_context_feedback.NoObservedEffectTests.test_opt_in_no_effect_bounded_stop_and_legacy_views_unchanged',
+    'test_context_feedback.NoObservedEffectTests.test_phase_specific_preservation_requires_exact_full_or_selected_candidate_facets',
+    'test_context_feedback.NoObservedEffectTests.test_legacy_necessary_intermediate_edit_remains_available',
     'test_contract.ContractTests.test_platform_without_descriptor_keeps_in_memory_api',
     'test_contract.ContractTests.test_reject_scope_and_unbound_argv',
     'test_contract.ContractTests.test_ordered_json_accepts_finite_decimal_literals_and_raw_roundtrip',
@@ -167,7 +174,7 @@ def test_ids(group):
 def run_roster():
     loader = unittest.TestLoader()
     suite = loader.loadTestsFromNames(ROSTER)
-    if loader.errors or len(ROSTER) != 77 or len(set(ROSTER)) != 77:
+    if loader.errors or len(ROSTER) != 84 or len(set(ROSTER)) != 84:
         raise SystemExit("Invalid reviewed portable roster")
     if tuple(test_ids(suite)) != ROSTER:
         raise SystemExit("Portable test discovery did not match the exact reviewed roster")
