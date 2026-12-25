@@ -201,6 +201,9 @@ class LoopTests(unittest.TestCase):
         self.assertNotIn("patch",result);text=adapter.frames[1][1]["content"]
         self.assertIn("nothing changed or tested",text)
         self.assertNotIn("Or request a current source read",text)
+        for frame in adapter.frames:
+            self.assertNotIn('"action":"read"',frame[0]["content"])
+            self.assertIn('"action":"decline"',frame[0]["content"])
 
     def test_defined_invalid_is_not_transport_failure(self):
         class Mock:
@@ -232,6 +235,11 @@ class LoopTests(unittest.TestCase):
         self.assertEqual((result["reason"],result["calls"]),("model_declined",2))
         self.assertTrue(adapter.frames[0].allow_find)
         self.assertIn('"action":"find"',adapter.frames[0].messages()[0]['content'])
+        # This single small file is already fully shown: lookup is independent
+        # of the impossible request to read an unshown span.
+        for frame in adapter.frames:
+            self.assertFalse(frame.allow_span_read)
+            self.assertNotIn('"action":"read"',frame.messages()[0]['content'])
         self.assertFalse(adapter.frames[1].allow_find)
         self.assertNotIn('"action":"find"',adapter.frames[1].messages()[0]['content'])
         current=json.loads(adapter.frames[1]._working)
@@ -242,6 +250,97 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(step['lookup_snapshot'],self.base.digest)
         self.assertEqual(json.loads(adapter.frames[0]._working)['spans'],current['spans'])
         self.assertEqual({p for p,_ in self.runner.events},{self.base.digest})
+
+    def test_live_span_read_cue_tracks_actual_ability(self):
+        import json
+        from harness.contract import Case, Contract
+        from harness.verify import Observation
+        files = {"pkg/api.py":"from .helpers import helper\ndef clean(x):\n    return helper(x)\n",
+                 "pkg/helpers.py":"def helper(x):\n    return x\n",
+                 "pkg/notes.py":"# unshown neutral note\n"}
+        base = snapshot(files)
+        contract = Contract.from_request("Change the returned value; preserve the other case.",
+                      read_paths=tuple(files),edit_paths=("pkg/api.py",)).revise(cases=(
+                      Case("delta","change",("python","pkg/api.py","clean"),"request",
+                           stdin='{"args":["x"],"kwargs":{}}',stdout='{"return":"X"}\n',exit_code=0),
+                      Case("guard","preserve",("python","pkg/api.py","clean"),"request",
+                           stdin='{"args":["y"],"kwargs":{}}',stdout='{"return":"y"}\n',exit_code=0)))
+        class Recorded:
+            def __init__(self):self.events=[]
+            def run(self,tree,case,env,*,fresh):
+                assert env=="synthetic" and fresh
+                self.events.append(tree.digest)
+                return Observation(0,b'{"return":"x"}\n' if case.kind=="change" else case.stdout.encode(),b"")
+        class Mock:
+            def __init__(self,*actions):self.actions=iter(actions);self.frames=[]
+            def count_input(self,frame,**kw):return 100
+            def generate(self,frame,*args,**kw):
+                self.frames.append(frame)
+                return model._finished_text(json.dumps(next(self.actions)),model.Usage(source="synthetic"),
+                                            anchored=frame.anchored,allow_find=frame.allow_find)
+        read={"action":"read","span":"v0:s2"};decline={"action":"decline","reason":"done"}
+        def drive(reads,*actions,guided=False):
+            script=Mock(*actions);runner=Recorded()
+            result=engine.run(base,contract,"synthetic",runner,script,anchored=True,function_leads=guided,
+                              limits=engine.Limits(calls=3,reads=reads))
+            self.assertEqual(set(runner.events),{base.digest})
+            self.assertNotIn("patch",result)
+            self.assertFalse(result["original_written"])
+            return result,script.frames
+        def view(frame,available):
+            self.assertIs(frame.allow_span_read,available)
+            system=frame.messages()[0]["content"]
+            self.assertEqual('"action":"read"' in system,available)
+            self.assertIn('"action":"propose"',system)
+            self.assertIn('"action":"decline"',system)
+            self.assertEqual(sum(len(m["content"].encode()) for m in frame.messages()),frame.prompt_bytes)
+            d=json.loads(frame._working)["spans"]
+            self.assertEqual(set(d),{"v0:s1","v0:s2","v0:s3"})
+            self.assertNotIn(files["pkg/notes.py"],d["v0:s3"])
+            self.assertTrue(d["v0:s3"].endswith("; read to see" if available else "; not shown"))
+            self.assertTrue(d["v0:s1"].endswith(files["pkg/api.py"]))
+            return d
+        with self.subTest("zero quota and unchanged invalid read handling"):
+            result,frames=drive(0,read,read)
+            self.assertEqual((result["reason"],result["calls"]),("invalid_or_stale_proposal",2))
+            for frame in frames:
+                d=view(frame,False)
+                self.assertFalse(frame.allow_find)
+                self.assertTrue(d["v0:s2"].endswith("; not shown"))
+                self.assertNotIn(files["pkg/helpers.py"],d["v0:s2"])
+            self.assertEqual(json.loads(frames[1]._working)["witness"]["action_feedback"]["invalid_action"],
+                             "read_unavailable_or_duplicate")
+        with self.subTest("last ordinary read"):
+            result,frames=drive(1,read,decline)
+            self.assertEqual((result["reason"],result["calls"]),("model_declined",2))
+            before,after=view(frames[0],True),view(frames[1],False)
+            self.assertTrue(frames[0].allow_find)
+            self.assertFalse(frames[1].allow_find)
+            self.assertTrue(before["v0:s2"].endswith("; read to see"))
+            self.assertEqual(after["v0:s2"],before["v0:s2"].removesuffix("; read to see")+"\n"+files["pkg/helpers.py"])
+            self.assertEqual(before["v0:s1"],after["v0:s1"])
+            self.assertEqual(after["v0:s3"],before["v0:s3"].removesuffix("; read to see")+"; not shown")
+        with self.subTest("last guided read before first model call"):
+            result,frames=drive(1,decline,guided=True)
+            self.assertEqual((result["reason"],result["calls"]),("model_declined",1))
+            d=view(frames[0],False)
+            self.assertFalse(frames[0].allow_find)
+            self.assertTrue(d["v0:s2"].endswith(files["pkg/helpers.py"]))
+            leads=json.loads(frames[0]._working)["witness"]["source_leads"]["locations"]
+            self.assertEqual([(l["symbol"],l["issued"]) for l in leads],[("clean","v0:s1"),("helper","v0:s2")])
+        with self.subTest("all shown but lookup remains available after empty proposal"):
+            script=Mock({"action":"propose","edits":[]},decline)
+            result=engine.run(self.base,self.contract,"synthetic",self.runner,script,anchored=True,
+                              limits=engine.Limits(reads=1))
+            self.assertEqual((result["reason"],result["calls"]),("model_declined",2))
+            for frame in script.frames:
+                self.assertFalse(frame.allow_span_read)
+                self.assertTrue(frame.allow_find)
+                self.assertNotIn('"action":"read"',frame.messages()[0]["content"])
+                self.assertIn('"action":"find"',frame.messages()[0]["content"])
+            feedback=json.loads(script.frames[1]._working)["witness"]["action_feedback"]["hint"]
+            self.assertIn("Or use the offered literal lookup.",feedback)
+            self.assertNotIn("Or request a current source read.",feedback)
 
     def test_native_does_not_disclose_extra_snapshot_file(self):
         import json

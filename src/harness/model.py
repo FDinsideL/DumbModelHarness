@@ -180,10 +180,10 @@ def parse_action(text: str, *, allow_find=False) -> dict:
     raise ModelError("unknown or malformed action")
 
 
-def _frame_policy(anchored: bool, proposal_only: bool, allow_find=False,allow_ranges=False,unified_paths=()) -> str:
+def _frame_policy(anchored: bool, proposal_only: bool, allow_find=False,allow_ranges=False,unified_paths=(),allow_span_read=True) -> str:
     if type(allow_ranges) is not bool or (allow_ranges and not anchored):
         raise ModelError("range surface requires anchored views")
-    base = _base_policy(anchored,proposal_only,allow_find)
+    base = _base_policy(anchored,proposal_only,allow_find,allow_span_read)
     if unified_paths:
         # Path list is host-issued, never specified by the witness or proposal.
         base = base.replace("Return ONE JSON object", "For JSON actions return ONE JSON object")
@@ -200,12 +200,15 @@ def _frame_policy(anchored: bool, proposal_only: bool, allow_find=False,allow_ra
             'do not copy N| labels or line endings. Do not mix edit forms.')
 
 
-def _base_policy(anchored: bool, proposal_only: bool, allow_find=False) -> str:
-    if type(anchored) is not bool or type(proposal_only) is not bool or type(allow_find) is not bool or (allow_find and proposal_only):
+def _base_policy(anchored: bool, proposal_only: bool, allow_find=False,allow_span_read=True) -> str:
+    if type(anchored) is not bool or type(proposal_only) is not bool or type(allow_find) is not bool or type(allow_span_read) is not bool or (allow_find and proposal_only):
         raise ModelError("invalid frame action surface")
     if not proposal_only:
         from . import anchors
         base = anchors.POLICY if anchored else _POLICY
+        if not allow_span_read:
+            base = base.replace('{"action":"read","span":"ID"}; ', '')
+            base = base.replace('Read missing source instead of guessing. ', '')
         if not allow_find:
             return base
         base = base.replace('No commands, paths or test verdicts.', 'No commands or test verdicts.')
@@ -230,15 +233,16 @@ class Frame:
     allow_find: bool = False
     allow_ranges: bool = False
     unified_paths: tuple[str, ...] = ()
+    allow_span_read: bool = True
 
     def messages(self) -> list[dict[str, str]]:
-        return [{"role": "system", "content": _frame_policy(self.anchored, self.proposal_only, self.allow_find,self.allow_ranges,self.unified_paths)},
+        return [{"role": "system", "content": _frame_policy(self.anchored, self.proposal_only, self.allow_find,self.allow_ranges,self.unified_paths,self.allow_span_read)},
                 {"role": "user", "content": self._contract + "\n" + self._working}]
 
 
 def compose_frame(intent: str, visible_cases, spans: dict[str, str], witness=None, *,
                   input_byte_limit: int = 65536, anchored: bool = False,
-                  proposal_only: bool = False, allow_find: bool = False, allow_ranges: bool = False, unified_paths=()) -> Frame:
+                  proposal_only: bool = False, allow_find: bool = False, allow_ranges: bool = False, unified_paths=(), allow_span_read: bool = True) -> Frame:
     """Caller supplies *current* spans and the one current witness, not a run transcript."""
     if not (type(intent) is str and intent.strip()
             and type(input_byte_limit) is int and 0 < input_byte_limit <= _MAX_FRAME
@@ -258,10 +262,10 @@ def compose_frame(intent: str, visible_cases, spans: dict[str, str], witness=Non
         work = "\n".join(sections)
     else:
         work = _json({"spans": spans, "witness": witness})
-    size = _size(_frame_policy(anchored, proposal_only, allow_find,allow_ranges,unified_paths)) + _size(contract) + 1 + _size(work)
+    size = _size(_frame_policy(anchored, proposal_only, allow_find,allow_ranges,unified_paths,allow_span_read)) + _size(contract) + 1 + _size(work)
     if size > input_byte_limit:
         raise ModelError("input byte limit exceeded; narrow the view, not the contract")
-    return Frame(contract, work, size, anchored, proposal_only, allow_find, allow_ranges, unified_paths)
+    return Frame(contract, work, size, anchored, proposal_only, allow_find, allow_ranges, unified_paths, allow_span_read)
 
 
 @dataclass(frozen=True)

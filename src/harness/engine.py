@@ -348,7 +348,7 @@ def _owner_full_label(contract, spans, shown, owner_regions):
             "old may quote unchanged context")
 
 
-def make_frame(contract, spans, shown, evidence=None, *, anchored=False, proposal_only=False,allow_find=False,issued=None,unified_tree=None,owner_regions=(),complete_alias=None,owner_full_label=False):
+def make_frame(contract, spans, shown, evidence=None, *, anchored=False, proposal_only=False,allow_find=False,issued=None,unified_tree=None,owner_regions=(),complete_alias=None,owner_full_label=False,allow_span_read=True):
     if q:=contract.next_question():
         raise ValueError(q)  # internal frame builder; callers return needs_decision first
     if bool(getattr(getattr(contract,"scope",None),"edit_regions",None)) != bool(owner_regions):
@@ -395,7 +395,7 @@ def make_frame(contract, spans, shown, evidence=None, *, anchored=False, proposa
             continue
         if proposal_only and key not in shown:
             continue
-        display[key] = name + ("\n"+s.old.decode() if key in shown else "; read to see")
+        display[key] = name + ("\n"+s.old.decode() if key in shown else ("; read to see" if allow_span_read else "; not shown"))
     if emitted != set(issued or {}):raise ValueError("unrendered range view")
     # Carry owner decisions verbatim; no generated summary is an oracle.
     owner_sources = {s.id:s.text for s in contract.sources if s.origin == "owner" and s.text != contract.intent}
@@ -415,7 +415,7 @@ def make_frame(contract, spans, shown, evidence=None, *, anchored=False, proposa
     if len(contract.read_paths)>1:
         visible["owner_scope"]={"read_only":[p for p in contract.read_paths if p not in contract.edit_paths],
                                 "editable":list(contract.edit_paths)}
-    return wire.compose_frame(contract.intent, visible, display, evidence, anchored=anchored, proposal_only=proposal_only, allow_find=allow_find, allow_ranges=bool(issued),unified_paths=tuple(sorted(full_diff_paths(unified_tree,spans,shown,issued=issued)&set(contract.edit_paths))) if unified_tree is not None else ())
+    return wire.compose_frame(contract.intent, visible, display, evidence, anchored=anchored, proposal_only=proposal_only, allow_find=allow_find, allow_ranges=bool(issued),unified_paths=tuple(sorted(full_diff_paths(unified_tree,spans,shown,issued=issued)&set(contract.edit_paths))) if unified_tree is not None else (),allow_span_read=allow_span_read)
 
 
 def unissued_catalog(spans, shown):
@@ -579,12 +579,13 @@ def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=
                 if pending_find[0] != current.digest:
                     raise ValueError("stale search result")
                 signal = {"check":signal,"source_lookup":pending_find[1]}
-            can_read = reads < limits.reads and (allow_find or bool(set(spans) - shown))
+            allow_span_read = reads < limits.reads and bool(set(spans) - shown)
+            can_read = allow_span_read or allow_find
             surface_key = af.empty_key(current.digest, shown, ver._hash(signal),
                                        (anchored, can_read, limits.reads-reads, limits.find_bytes-find_charge))
             if feedback is not None:signal={"check":signal,"action_feedback":feedback}
             issued=range_views(current,contract,base.digest,spans,shown) if line_ranges else {}
-            frame = make_frame(contract, spans, shown, signal, anchored=anchored, allow_find=allow_find, issued=issued,unified_tree=current if unified_diffs else None,owner_regions=ws.enforce_regions(base,current,contract))
+            frame = make_frame(contract, spans, shown, signal, anchored=anchored, allow_find=allow_find, issued=issued,unified_tree=current if unified_diffs else None,owner_regions=ws.enforce_regions(base,current,contract),allow_span_read=allow_span_read)
             unified_snapshot = current.digest if frame.unified_paths else None
             pending_find = None  # one next-frame emission, never replay stale source
             input_tokens = adapter.count_input(frame, deadline=work_deadline, max_output=limits.output)
@@ -628,7 +629,7 @@ def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=
                     prior_empty = surface_key
                     invalid += 1
                     feedback = {"invalid_action":af.EMPTY,"applied":False,
-                                "hint":af.empty_hint(anchored=anchored,can_read=can_read)}
+                                "hint":af.empty_hint(anchored=anchored,can_read=allow_span_read,can_find=allow_find)}
                     continue
             if action_error is not None and isinstance(exc,action_error) and invalid == 0:
                 invalid += 1

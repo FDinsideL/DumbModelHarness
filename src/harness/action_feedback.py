@@ -9,10 +9,11 @@ def empty_proposal(action):
     return type(action) is dict and (
         action == {"edits": []} or action == {"action": "propose", "edits": []})
 
-def empty_hint(*, anchored, can_read, external=False):
+def empty_hint(*, anchored, can_read, external=False, can_find=False):
     fields = "path,old,new" if external else "span,old,new" if anchored else "span,replacement"
     head = "0 edits; nothing changed or tested. Supply at least 1 edit with " + fields + "."
-    return head + (" Or request a current source read." if can_read else "")
+    return head + (" Or request a current source read." if can_read else
+                   " Or use the offered literal lookup." if can_find else "")
 
 def empty_key(snapshot_digest, issued, evidence, capabilities):
     """Pure prior-state comparison; caller supplies stable public-evidence/action identities."""

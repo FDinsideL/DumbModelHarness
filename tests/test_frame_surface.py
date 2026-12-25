@@ -25,7 +25,33 @@ class FrameSurfaceTest(unittest.TestCase):
             self.assertEqual(frame, model.compose_frame(*data, anchored=anchored, proposal_only=True, input_byte_limit=actual))
             with self.assertRaises(model.ModelError):
                 model.compose_frame(*data, anchored=anchored, proposal_only=True, input_byte_limit=actual-1)
-        for kwargs in ({'proposal_only': 1}, {'anchored': 'yes'}):
+            self.assertEqual(frame.messages(), model.compose_frame(*data, anchored=anchored, proposal_only=True,
+                                                                  allow_span_read=False).messages())
+            for find in (False, True):
+                with self.subTest(anchored=anchored, find=find):
+                    opts = dict(anchored=anchored, allow_find=find, allow_ranges=anchored, unified_paths=('x.py',))
+                    available = model.compose_frame(*data, **opts)
+                    unavailable = model.compose_frame(*data, allow_span_read=False, **opts)
+                    system = unavailable.messages()[0]['content']
+                    self.assertEqual(system, available.messages()[0]['content'].replace(
+                        '{"action":"read","span":"ID"}; ', '').replace('Read missing source instead of guessing. ', ''))
+                    self.assertEqual(unavailable.messages()[1], available.messages()[1])
+                    self.assertTrue(available.allow_span_read)
+                    self.assertFalse(unavailable.allow_span_read)
+                    self.assertNotIn('"action":"read"', system)
+                    self.assertIn('"action":"propose"', system)
+                    self.assertIn('"action":"decline"', system)
+                    self.assertEqual('"action":"find"' in system, find)
+                    self.assertEqual('"new_lines"' in system, anchored)
+                    self.assertIn('--- a/PATH', system)
+                    actual = sum(len(row['content'].encode('utf-8')) for row in unavailable.messages())
+                    self.assertEqual(unavailable.prompt_bytes, actual)
+                    self.assertEqual(available.prompt_bytes - actual, 31 if anchored else 72)
+                    self.assertEqual(unavailable, model.compose_frame(*data, allow_span_read=False,
+                                                                     input_byte_limit=actual, **opts))
+                    with self.assertRaises(model.ModelError):
+                        model.compose_frame(*data, allow_span_read=False, input_byte_limit=actual-1, **opts)
+        for kwargs in ({'proposal_only': 1}, {'anchored': 'yes'}, {'allow_span_read': 1}):
             with self.assertRaises(model.ModelError):
                 model.compose_frame(*data, **kwargs)
 
