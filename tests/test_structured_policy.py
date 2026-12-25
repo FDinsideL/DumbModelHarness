@@ -315,6 +315,51 @@ class StructuredPolicyTests(unittest.TestCase):
             with self.subTest(empty_toml=label),self.assertRaisesRegex(ValueError,reason):
                 run("frame",bad)
 
+    def test_real_cli_toml_horizontal_table_whitespace(self):
+        def cli(kind,b,rc=0):
+            p=subprocess.run([sys.executable,"-B","-m","harness","portable",kind],input=packed(b),
+                             env={**os.environ,"PYTHONPATH":"src"},cwd=ROOT,capture_output=True,timeout=8)
+            self.assertEqual(p.returncode,rc,p.stdout+p.stderr)
+            return json.loads(p.stdout)
+        for header in (b'[tool.labels]', b'[ tool . labels ]', b'\t[ tool\t.\tlabels\t]'):
+            with self.subTest(header=header):
+                raw=b'# keep\r\n'+header+b' # keep header\r\nactive = false # switch\r\n[other]\r\nn=0xA_B'
+                b=base("toml")
+                b["files"]["prefs.toml"]=dict(base64=base64.b64encode(raw).decode(),mode=0o640)
+                b["files"]["read.txt"]=dict(base64=base64.b64encode(b"untouched\n").decode(),mode=0o444)
+                b["contract"]["scope"]["read_paths"].append("read.txt")
+                b["policy"]["rules"][0]["path"]=["tool","labels","active"]
+                b["policy"]["rules"].append(dict(file="prefs.toml",path=["tool","labels","extra"],op="add",shape="flag"))
+                initial=snapshot(b)
+                f=cli("frame",b)
+                self.assertEqual(f,run("frame",b))
+                self.assertEqual((f["status"],f["observed_checks"]),("unverified",0))
+                pinned={**b,"base_digest":f["base"],"contract_digest":f["contract"],"policy_digest":f["policy_digest"]}
+                edits=[{"id":"r1","value":True},{"id":"r2","value":False}]
+                r=cli("propose",{**pinned,"action":{"action":"propose","edits":edits},"include_rollback":True})
+                i=cli("inspect",{**pinned,"patch":r["diagnostic_patch"],"include_rollback":True})
+                expected=raw.replace(b'false # switch\r\n',b'true # switch\r\nextra = false\r\n')
+                changed=ws.apply_patch(initial,r["diagnostic_patch"])
+                self.assertEqual(changed.files["prefs.toml"],ws.FileEntry(expected,0o640))
+                self.assertEqual(changed.files["read.txt"],initial.files["read.txt"])
+                self.assertEqual(ws.apply_patch(changed,r["rollback_patch"]),initial)
+                self.assertEqual(i["policy_receipt"],r["policy_receipt"])
+                self.assertEqual(i["rollback_patch"],r["rollback_patch"])
+                self.assertEqual((i["status"],i["observed_checks"]),("unverified",0))
+                self.assertFalse(i["project_execution"]);self.assertFalse(i["original_written"])
+                self.assertEqual(snapshot(b),initial)
+
+                # An implicit parent is still not addressable. Same spelling
+                # with whitespace is just syntax, not a new write permission.
+                illegal=copy.deepcopy(b)
+                illegal["policy"]["rules"][1]["path"]=["tool","extra"]
+                self.assertEqual(cli("frame",illegal,3)["status"],"unverified")
+                # Rewriting a header to a semantically identical spelling is
+                # not part of the policy; exact byte replay must reject it.
+                alt=b'[ tool . labels ]' if header==b'[tool.labels]' else b'[tool.labels]'
+                edited=ws.Snapshot({**changed.files,"prefs.toml":ws.FileEntry(expected.replace(header,alt),0o640)},changed.editable)
+                self.assertEqual(cli("inspect",{**pinned,"patch":ws.patch(initial,edited)},3)["status"],"unverified")
+
     def test_real_cli_json_and_toml(self):
         def cli(kind,b):
             p=subprocess.run([sys.executable,"-B","-m","harness","portable",kind],input=packed(b),

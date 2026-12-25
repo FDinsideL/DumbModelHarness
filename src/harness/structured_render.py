@@ -16,6 +16,7 @@ MAX_NODES = 32768
 _BARE = re.compile(r'[A-Za-z0-9_-]+\Z')
 _WS = re.compile(r'[ \t\r\n]*')
 _HEADER = re.compile(r'[ \t]*\[([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)\][ \t]*(?:#.*)?\Z')
+_SPACED_HEADER = re.compile(r'[ \t]*\[[ \t]*([A-Za-z0-9_-]+(?:[ \t]*\.[ \t]*[A-Za-z0-9_-]+)*)[ \t]*\][ \t]*(?:#.*)?\Z')
 _ASSIGN = re.compile(r'[ \t]*([A-Za-z0-9_-]+)[ \t]*=[ \t]*')
 # Numeric tokens are ASCII and cannot contain whitespace or comments.
 _NUM_TOKEN = re.compile(r'[0-9+-][^ \t#]*')
@@ -146,10 +147,20 @@ def _toml(s):
         if not trimmed or trimmed.startswith('#'): continue
         count+=1
         if count>MAX_NODES: _fail('too many TOML entries')
-        header=_HEADER.fullmatch(body)
-        if header:
+        if trimmed.startswith('['):
+            header=_HEADER.fullmatch(body)
+            if header:
+                current=tuple(header[1].split('.'))
+            else:
+                # The relaxed grammar only adds horizontal whitespace inside
+                # brackets; avoid a second scan of impossible header spellings.
+                close=trimmed.find(']')
+                if close<0 or (trimmed.find(' ',1,close)<0 and trimmed.find('\t',1,close)<0):
+                    _fail('unsupported TOML table, key or assignment')
+                header=_SPACED_HEADER.fullmatch(body)
+                if not header: _fail('unsupported TOML table, key or assignment')
+                current=tuple(part.strip(' \t') for part in header[1].split('.'))
             if groups[()] is None: groups[()]=start
-            current=tuple(header[1].split('.'))
             if len(current)>MAX_DEPTH or current in groups: _fail('duplicate or over-deep table')
             groups[current]=pos
             continue
