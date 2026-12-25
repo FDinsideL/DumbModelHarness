@@ -19,6 +19,25 @@ POLICY = (
 )
 
 
+def _merge_retained_context(rows):
+    """Coalesce only exact overlapping UTF-8 snippets that survived pruning."""
+    if len(rows) != 2 or any(type(r) not in (list, tuple) or len(r) != 2
+                            or type(r[0]) is not int or type(r[1]) is not str for r in rows):
+        return rows
+    (a, first), (b, second) = rows
+    try:
+        left, right = first.encode("utf-8"), second.encode("utf-8")
+        offset = b - a
+        if a < 0 or not 0 <= offset < len(left) or not right:
+            return rows
+        overlap = min(len(left) - offset, len(right))
+        if left[offset:offset + overlap] != right[:overlap]:
+            return rows
+        return [[a, (left + right[overlap:]).decode("utf-8")]]
+    except UnicodeError:
+        return rows
+
+
 class AnchorError(wire.ModelError):
     """Structured public feedback. No submitted replacement or unknown ID is echoed."""
     def __init__(self, code, edit=None, *, span=None, count=None, at=(), head_at=(), context=(), replacement_present=None):
@@ -41,6 +60,8 @@ class AnchorError(wire.ModelError):
                 d["context"].pop()
             if not d["context"]:
                 del d["context"]
+            else:
+                d["context"] = _merge_retained_context(d["context"])
         self.code, self.detail = code, d
         super().__init__(code + ("; edit="+str(edit) if edit is not None else "")
                          + ("; span="+d["span"] if "span" in d else "")
