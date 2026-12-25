@@ -992,3 +992,233 @@ class LocalizeTests(TestCase):
             self.assertFalse(hint["widen"])
             self.assertEqual(checked.call_count, 0)
             self.assertEqual(parsed.call_count, 2)
+
+
+class AdvisoryOwnerRegionTests(TestCase):
+    @staticmethod
+    def grant(snap, path, start, stop, operation="replace", *, digest=None, mode=None):
+        from harness.contract import EditRegion
+        entry = snap.files[path]
+        return EditRegion(path, start, stop, entry.digest if digest is None else digest,
+                          entry.mode if mode is None else mode, operation, "request")
+
+    @staticmethod
+    def scoped(c, *regions):
+        return c.revise(scope=replace(c.scope, edit_regions=tuple(regions)))
+
+    def assert_hints(self, snap, legacy, scoped, labels, *, visible=None,
+                     shown_paths=None, spare=0, guided_labels=None, opened=0):
+        from harness import engine, guidance
+
+        def nonlabels(hint):
+            return {**hint, "locations": [{k: v for k, v in row.items() if k != "writable"}
+                                          for row in hint["locations"]]}
+
+        before = (snap.digest, legacy.digest, scoped.digest)
+        expected = loc.localize(snap, legacy, fail(), visible_paths=visible)
+        actual = loc.localize(snap, scoped, fail(), visible_paths=visible)
+        self.assertIsNotNone(expected)
+        self.assertIsNotNone(actual)
+        self.assertEqual(nonlabels(actual), nonlabels(expected))
+        self.assertEqual([r["writable"] for r in actual["locations"]], labels)
+        spans = engine._spans(snap, scoped.edit_paths, 0, MAIN)
+        shown = {i for i, span in spans.items() if shown_paths is None or span.path in shown_paths}
+        signal0, served0, used0, hint0 = guidance.guided(snap, legacy, fail(), spans, shown, spare_reads=spare)
+        signal, served, used, hint = guidance.guided(snap, scoped, fail(), spans, shown, spare_reads=spare)
+        self.assertIsNotNone(hint0)
+        self.assertIsNotNone(hint)
+        self.assertEqual(nonlabels(hint), nonlabels(hint0))
+        self.assertEqual([r["writable"] for r in hint["locations"]],
+                         labels if guided_labels is None else guided_labels)
+        self.assertEqual((served, used), (served0, used0))
+        self.assertEqual(used, opened)
+        self.assertEqual(signal, {**fail(), "source_leads": hint})
+        self.assertEqual(signal0, {**fail(), "source_leads": hint0})
+        self.assertLessEqual(len(json.dumps(hint, ensure_ascii=True, separators=(",", ":")).encode()), 2048)
+        self.assertEqual((snap.digest, legacy.digest, scoped.digest), before)
+        return actual
+
+    def test_explicit_grant_labels_complete_physical_extents(self):
+        # Whole reported lines include their physical terminators and any BOM.
+        # The label says extent is granted, not that every edit operation is legal.
+        for eol in (b"\n", b"\r\n", b"\r"):
+            for tail in (b"", eol):
+                first = b"\xef\xbb\xbfdef clean(x):" + eol + "    return fold('한')".encode() + eol
+                raw = first + eol + b"def fold(x):" + eol + b"    return x" + tail
+                snap, legacy = setup({MAIN: raw}, preserves=[(MAIN, "fold")])
+                stop = len(first)
+                cases = [(0, stop, "replace", [True, False]),
+                         (stop, len(raw), "replace", [False, True]),
+                         (3, stop, "replace", [False, False]),
+                         (0, stop-len(eol), "replace", [False, False]),
+                         (0, len(raw), "replace", [True, True]),
+                         (len(raw), len(raw), "insert", [False, False]),
+                         (0, stop, "delete", [True, False])]
+                if tail:
+                    cases.append((stop, len(raw)-len(tail), "replace", [False, False]))
+                for a, z, operation, labels in cases:
+                    with self.subTest(eol=eol, tail=bool(tail), start=a, stop=z, operation=operation):
+                        c = self.scoped(legacy, self.grant(snap, MAIN, a, z, operation))
+                        self.assertEqual(len(ws.enforce_regions(snap, snap, c)), 1)
+                        if eol == b"\r":
+                            # CR-only tokenizer admission differs between runtimes.
+                            # The unchanged path-wide policy decides only this lexical
+                            # prerequisite; either outcome has strict assertions.
+                            legacy_hint = loc.localize(snap, legacy, fail())
+                            if legacy_hint is None:
+                                from harness import engine, guidance
+                                before = (snap.digest, legacy.digest, c.digest)
+                                spans = engine._spans(snap, c.edit_paths, 0, MAIN)
+                                shown = set(spans)
+                                for policy in (legacy, c):
+                                    self.assertIsNone(loc.localize(snap, policy, fail()))
+                                    self.assertEqual(guidance.guided(snap, policy, fail(), spans, shown),
+                                                     (fail(), shown, 0, None))
+                                self.assertEqual((snap.digest, legacy.digest, c.digest), before)
+                                continue
+                            self.assertEqual(legacy_hint, {
+                                "basis": "static leads, not an execution trace",
+                                "locations": [
+                                    {"path": MAIN, "symbol": "clean", "start": 1, "end": 2,
+                                     "basis": "authorized case target", "writable": True},
+                                    {"path": MAIN, "symbol": "fold", "start": 4, "end": 5,
+                                     "basis": "possible local call", "writable": True},
+                                ],
+                                "preserve_case_ids": ["guard0"], "widen": False,
+                            })
+                        h = self.assert_hints(snap, legacy, c, labels)
+                        self.assertEqual(keys(h), [(MAIN, "clean"), (MAIN, "fold")])
+                        self.assertEqual(h["preserve_case_ids"], ["guard0"])
+
+    def test_explicit_grant_rejects_unproven_boundaries_and_pins(self):
+        prefix = "# 한\r\n".encode()
+        raw = prefix + "def clean(x):\r\n    return fold('한')\r\n\r\ndef fold(x): return x\r\n".encode()
+        snap, legacy = setup({MAIN: raw}, preserves=[(MAIN, "fold")])
+        # These invalid starting offsets precede both definitions, with stop at
+        # EOF: containment alone would falsely label both complete lines writable.
+        invalid = (self.grant(snap, MAIN, prefix.index("한".encode())+1, len(raw)),
+                   self.grant(snap, MAIN, prefix.index(b"\r\n")+1, len(raw)),
+                   self.grant(snap, MAIN, raw.index("한".encode(), len(prefix))+1, len(raw)),
+                   self.grant(snap, MAIN, 0, raw.index(b"\r\n", len(prefix))+1),
+                   self.grant(snap, MAIN, 0, len(raw)+1),
+                   self.grant(snap, MAIN, 0, len(raw), digest="0"*64),
+                   self.grant(snap, MAIN, 0, len(raw), mode=0o600))
+        for region in invalid:
+            with self.subTest(region=region):
+                c = self.scoped(legacy, region)
+                with self.assertRaises(ws.ScopeDenied):
+                    ws.enforce_regions(snap, snap, c)
+                self.assert_hints(snap, legacy, c, [False, False])
+
+    def test_explicit_grant_proof_is_local_to_the_reported_current_file(self):
+        hidden = "pkg/other.py"
+        src = {MAIN: b"from .text import fold\ndef clean(x): return fold(x)\n",
+               TEXT: b"def fold(x): return x\n", hidden: b"def hidden(x): return x + 1\n"}
+        base, legacy = setup(src, editable=tuple(src), preserves=[(TEXT, "fold")])
+        c = self.scoped(legacy, *(self.grant(base, p, 0, len(raw)) for p, raw in src.items()))
+        # A legitimate edit of another region does not stale the unaffected file's
+        # exact pin. Without the original, the changed file itself stays unproven.
+        for path, changed, labels in ((hidden, src[hidden].replace(b"+ 1", b"+ 2"), [True, True]),
+                                      (TEXT, src[TEXT].replace(b"return x", b"return x + 1"), [True, False]),
+                                      (MAIN, src[MAIN].replace(b"fold(x)", b"fold(x) "), [False, True])):
+            with self.subTest(changed=path):
+                current = ws.Snapshot({**base.files, path: ws.FileEntry(changed, 0o644)}, base.editable)
+                self.assertEqual(len(ws.enforce_regions(base, current, c)), 3)
+                with self.assertRaises(ws.ScopeDenied):
+                    ws.enforce_regions(current, current, c)
+                with patch.object(loc, "_parse", wraps=loc._parse) as scan:
+                    h = loc.localize(current, c, fail(), visible_paths=(MAIN, TEXT))
+                self.assertEqual([call.args[0] for call in scan.call_args_list],
+                                 [current.files[MAIN].data, current.files[TEXT].data])
+                self.assertEqual([r["writable"] for r in h["locations"]], labels)
+                self.assert_hints(current, legacy, c, labels, visible=(MAIN, TEXT), shown_paths=(MAIN, TEXT))
+
+    def test_partial_advisory_false_preserves_real_operations_and_read_budget(self):
+        src = {MAIN: b"from .text import fold\ndef clean(x): return fold(x)\n",
+               TEXT: b"def fold(x): return x\n"}
+        base, legacy = setup(src, preserves=[(TEXT, "fold")])
+        raw = src[MAIN]
+        start = raw.index(b"fold(x)") + len(b"fold(")
+        for operation, stop, replacement in (("replace", start+1, b"y"),
+                                             ("insert", start, b" "), ("delete", start+1, b"")):
+            with self.subTest(operation=operation):
+                c = self.scoped(legacy, self.grant(base, MAIN, start, stop, operation))
+                changed = raw[:start] + replacement + raw[stop:]
+                good = ws.Snapshot({**base.files, MAIN: ws.FileEntry(changed, 0o644)}, base.editable)
+                self.assertEqual(len(ws.enforce_regions(base, good, c)), 1)
+                protected = ws.Snapshot({**base.files, MAIN: ws.FileEntry(
+                    changed.replace(b"def clean", b"def other"), 0o644)}, base.editable)
+                with self.assertRaises(ws.ScopeDenied):
+                    ws.enforce_regions(base, protected, c)
+                self.assert_hints(base, legacy, c, [False, False], shown_paths=(MAIN,),
+                                  guided_labels=[False], opened=0)
+                self.assert_hints(base, legacy, c, [False, False], shown_paths=(MAIN,),
+                                  spare=1, guided_labels=[False, False], opened=1)
+
+
+class AdvisoryOwnerRegionOptimizationTests(TestCase):
+    def test_byte_physical_offsets_match_prior_regex_and_eof(self):
+        import random
+        import re
+
+        # Normalize the previous helper's explicit EOF case to an end sentinel.
+        def reference(raw):
+            offsets = [0] + [m.end() for m in re.finditer(b"\\r\\n|\\r|\\n", raw)]
+            if offsets[-1] < len(raw):
+                offsets.append(len(raw))
+            return offsets
+
+        samples = [b"", b"\r", b"\n", b"\r\n", b"\xef\xbb\xbf", b"x\r\n\r\n"]
+        for i in range(256):
+            byte = bytes((i,))
+            samples.extend((byte, b"\r"+byte+b"\n", b"\n"+byte+b"\r", byte+b"\r\n"+byte))
+        rng = random.Random(104)
+        alphabet = ("x", "한", "é", "🟦", "\ufeff", "\r", "\n", "\r\n", "\v", "\f", "\x85", "")
+        for _ in range(256):
+            samples.append("".join(rng.choice(alphabet) for _ in range(rng.randrange(51))).encode())
+        for raw in samples:
+            self.assertEqual(loc._physical_line_offsets(raw), reference(raw), raw[:40])
+
+    def test_local_grant_proof_cache_is_lazy_file_scoped_and_call_local(self):
+        hidden = "pkg/unused.py"
+        first = b"def clean(x): return a(x)\n"
+        raw = first + b"def a(x): return b(x)\ndef b(x): return x\n"
+        other = b"def unused(x): return x + 1\n"
+        base, legacy = setup({MAIN: raw, hidden: other}, editable=(MAIN, hidden), preserves=[(MAIN, "b")])
+        grant = AdvisoryOwnerRegionTests.grant
+        scoped = AdvisoryOwnerRegionTests.scoped
+        c = scoped(legacy, grant(base, MAIN, 0, len(first)), grant(base, hidden, 0, len(other)))
+        original_digest = ws.FileEntry.digest.fget
+
+        def check(snap, policy, expected, digests, tables):
+            hashed = []
+            def counted(entry):
+                hashed.append(entry.data)
+                return original_digest(entry)
+            with (patch.object(ws.FileEntry, "digest", property(counted)),
+                  patch.object(loc, "_physical_line_offsets", wraps=loc._physical_line_offsets) as split):
+                hint = loc.localize(snap, policy, fail())
+            self.assertIsNotNone(hint)
+            self.assertEqual([row["writable"] for row in hint["locations"]], expected)
+            self.assertEqual(hashed, digests)
+            self.assertEqual([call.args[0] for call in split.call_args_list], tables)
+            return hint
+
+        # Path-wide labels never build a proof or byte table. Three scoped
+        # locations in one file hash/split once, even with another edited grant.
+        check(base, legacy, [True, True, True], [], [])
+        check(base, c, [True, False, False], [raw], [raw])
+        changed_other = ws.Snapshot({**base.files, hidden: ws.FileEntry(other.replace(b"+ 1", b"+ 2"), 0o644)}, base.editable)
+        self.assertEqual(len(ws.enforce_regions(base, changed_other, c)), 2)
+        check(changed_other, c, [True, False, False], [raw], [raw])
+        changed_raw = raw.replace(b"return a(x)", b"return a(x) ", 1)
+        changed_main = ws.Snapshot({**base.files, MAIN: ws.FileEntry(changed_raw, 0o644)}, base.editable)
+        self.assertEqual(len(ws.enforce_regions(base, changed_main, c)), 2)
+        check(changed_main, c, [False, False, False], [changed_raw], [])
+        check(base, c, [True, False, False], [raw], [raw])
+
+        # A reported read-only lead must not acquire a proof table or digest.
+        main = b"from .text import fold\ndef clean(x): return fold(x)\n"
+        s, legacy = setup({MAIN: main, TEXT: b"def fold(x): return x\n"})
+        c = scoped(legacy, grant(s, MAIN, 0, len(main)))
+        check(s, c, [True, False], [main], [main])

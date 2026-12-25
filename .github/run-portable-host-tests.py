@@ -62,6 +62,12 @@ ROSTER = (
     'test_structured_render.TestStructuredRendering.test_toml_new_global_with_pragma_and_eof',
     'test_structured_render.TestStructuredRendering.test_toml_unsupported_forms_fail_closed',
     'test_owner_regions.WholeContractRegionTests.test_sparse_disjoint_regions_readonly_in_memory',
+    'test_localize.AdvisoryOwnerRegionTests.test_explicit_grant_labels_complete_physical_extents',
+    'test_localize.AdvisoryOwnerRegionTests.test_explicit_grant_rejects_unproven_boundaries_and_pins',
+    'test_localize.AdvisoryOwnerRegionTests.test_explicit_grant_proof_is_local_to_the_reported_current_file',
+    'test_localize.AdvisoryOwnerRegionTests.test_partial_advisory_false_preserves_real_operations_and_read_budget',
+    'test_localize.AdvisoryOwnerRegionOptimizationTests.test_byte_physical_offsets_match_prior_regex_and_eof',
+    'test_localize.AdvisoryOwnerRegionOptimizationTests.test_local_grant_proof_cache_is_lazy_file_scoped_and_call_local',
     'test_advisory_windows.Advice.test_scoped_original_windows_and_exact_budget',
     'test_advisory_windows.Advice.test_scoped_insertion_and_retained_deletion_touch',
     'test_advisory_windows.Advice.test_scoped_retained_requires_exact_original',
@@ -174,7 +180,7 @@ def test_ids(group):
 def run_roster():
     loader = unittest.TestLoader()
     suite = loader.loadTestsFromNames(ROSTER)
-    if loader.errors or len(ROSTER) != 84 or len(set(ROSTER)) != 84:
+    if loader.errors or len(ROSTER) != 90 or len(set(ROSTER)) != 90:
         raise SystemExit("Invalid reviewed portable roster")
     if tuple(test_ids(suite)) != ROSTER:
         raise SystemExit("Portable test discovery did not match the exact reviewed roster")
