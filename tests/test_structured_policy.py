@@ -315,6 +315,132 @@ class StructuredPolicyTests(unittest.TestCase):
             with self.subTest(empty_toml=label),self.assertRaisesRegex(ValueError,reason):
                 run("frame",bad)
 
+    @staticmethod
+    def json_batch(n, *, split=False, general=False, padding=False, rescue=False,
+                   other_flexible=False, unused=False, value="x"*4096):
+        paths=["p.json","q.json"] if split or other_flexible else ["p.json"]
+        raw={p:b"{}\n" for p in paths}
+        if padding:
+            raw["p.json"]=b'{"padding":"'+b"P"*10000+b'","guard":"keep"}\r\n'
+        files={p:dict(base64=base64.b64encode(data).decode(),mode=0o640) for p,data in raw.items()}
+        files["read.txt"]=dict(base64=base64.b64encode(b"keep\n").decode(),mode=0o444)
+        rules=[dict(file=paths[i%2] if split else "p.json",path=[f"k{i:02}"],op="add",shape="value")
+               for i in range(n)]
+        shapes={"value":"string" if general else {"const":value}}
+        values=["x" if general else value for _ in rules]
+        if rescue:
+            shapes["flex"]="string"
+            rules.append(dict(file="p.json",path=["padding"],op="replace",shape="flex"))
+            values.append("ok")
+        if other_flexible:
+            shapes["flex"]="string"
+            rules.append(dict(file="q.json",path=["extra"],op="add",shape="flex"))
+            values.append("ok")
+        if unused:
+            shapes["spare"]={"const":"Y"*20000}
+        intent="Add only approved values; preserve all other bytes."
+        data={"schema":2,"files":files,"contract":{"version":1,"intent":intent,
+              "scope":{"read_paths":paths+["read.txt"],"edit_paths":paths},
+              "sources":[{"id":"req","origin":"owner","text":intent}],"cases":[]},
+              "policy":{"version":1,"files":{p:"json" for p in paths},"shapes":shapes,"rules":rules}}
+        edits=[dict(id=f"r{i+1}",value=v) for i,v in enumerate(values)]
+        return data,edits
+
+    def test_impossible_fixed_json_file_refused_before_frame(self):
+        # Each constant is valid individually. Only the complete file render
+        # proves the joint value/encoded-byte/separator budget contradiction.
+        for n,kw,reason in (
+                (64,{},"candidate byte budget exceeded"),
+                (66,{},"value byte budget exceeded"),
+                (63,{"padding":True},"candidate byte budget exceeded"),
+                (64,{"other_flexible":True},"candidate byte budget exceeded"),
+                (64,{"value":"é"*2048},"bounded bytes required")):
+            b,_=self.json_batch(n,**kw);before=copy.deepcopy(b)
+            pins={k:"0"*64 for k in ("base_digest","contract_digest","policy_digest")}
+            # No frame, stale/action/patch check or preview result may escape.
+            for kind,extra in (("frame",{}),("propose",{**pins,"action":action(0)}),
+                               ("inspect",{**pins,"patch":""})):
+                with self.subTest(n=n,reason=reason,kind=kind),self.assertRaisesRegex(ValueError,reason):
+                    run(kind,{**b,**extra})
+            with self.subTest(n=n,reason=reason,kind="cli"):
+                p=subprocess.run([sys.executable,"-B","-m","harness","portable","frame"],
+                    input=packed(b),env={**os.environ,"PYTHONPATH":"src"},cwd=ROOT,capture_output=True,timeout=8)
+                self.assertEqual(p.returncode,3,p.stdout[:200]+p.stderr)
+                self.assertEqual(p.stderr,b"")
+                refusal=json.loads(p.stdout)
+                self.assertEqual(refusal["status"],"unverified")
+                self.assertIn(reason,refusal["reason"])
+                self.assertFalse(refusal["original_written"])
+                self.assertTrue({"messages","candidate","diagnostic_patch","policy_receipt"}.isdisjoint(refusal))
+            self.assertEqual(b,before)
+        # Grouping must not depend on policy rule order, including a different
+        # flexible file preceding the impossible fixed file.
+        b,_=self.json_batch(64,other_flexible=True)
+        b["policy"]["rules"].reverse()
+        with self.assertRaisesRegex(ValueError,"candidate byte budget exceeded"):
+            run("frame",b)
+
+    def assert_json_batch_replay(self,b,edits,expected):
+        initial=snapshot(b);before=copy.deepcopy(b);f=run("frame",b);d=bound(b)
+        self.assertEqual((f["status"],f["observed_checks"]),("unverified",0))
+        self.assertFalse(f["original_written"]);self.assertFalse(f["project_execution"])
+        canonical=json.dumps(b["policy"],sort_keys=True,ensure_ascii=True,separators=(",",":"),allow_nan=False).encode()
+        self.assertEqual(f["policy_digest"],hashlib.sha256(b"weak-harness-structured-policy-v1\0"+canonical).hexdigest())
+        self.assertTrue({"candidate","diagnostic_patch","policy_receipt"}.isdisjoint(f))
+        r=run("propose",{**d,"action":{"action":"propose","edits":edits},"include_rollback":True})
+        candidate=ws.apply_patch(initial,r["diagnostic_patch"])
+        self.assertEqual(candidate,ws.Snapshot({**initial.files,**{p:ws.FileEntry(raw,initial.files[p].mode)
+                                                   for p,raw in expected.items()}},initial.editable))
+        self.assertEqual(ws.apply_patch(candidate,r["rollback_patch"]),initial)
+        self.assertEqual(run("inspect",{**d,"patch":r["diagnostic_patch"],"include_rollback":True})["policy_receipt"],r["policy_receipt"])
+        self.assertTrue(r["policy_receipt"]["rollback_replay_verified"])
+        self.assertEqual(r["observed_checks"],0)
+        self.assertFalse(r["original_written"]);self.assertFalse(r["project_execution"])
+        self.assertEqual(snapshot(b),initial);self.assertEqual(b,before)
+        return f
+
+    def test_feasible_fixed_json_batches_keep_exact_scope_and_replay(self):
+        frames={}
+        for n,kw,sizes in ((63,{},[258742]),(66,{"split":True},[135532,135532]),
+                           (66,{"general":True},[793]),(63,{"padding":True,"rescue":True},[258648]),
+                           (63,{"unused":True},[258742])):
+            with self.subTest(n=n,options=kw):
+                b,edits=self.json_batch(n,**kw);rules=b["policy"]["rules"]
+                # The fixtures are ASCII with known root spelling. Independently
+                # construct exact expected original-preserving JSON bytes.
+                after={p:{} for p in b["policy"]["files"]}
+                if kw.get("padding"): after["p.json"].update(padding="ok",guard="keep")
+                for rule,e in zip(rules,edits):after[rule["file"]][rule["path"][0]]=e["value"]
+                expected={p:(json.dumps(values,separators=(",",":")).encode()+b"\r\n"
+                             if kw.get("padding") else packed(values)+b"\n") for p,values in after.items()}
+                self.assertEqual(list(map(len,expected.values())),sizes)
+                f=self.assert_json_batch_replay(b,edits,expected)
+                if n==63 and (not kw or kw.get("unused")):frames[bool(kw)]=f
+                if kw.get("rescue"):
+                    # A later fixed rule may not re-enable preflight once a
+                    # flexible shrinking rule for that same file was seen.
+                    rules.insert(0,rules.pop());edits.insert(0,edits.pop())
+                    for i,e in enumerate(edits,1):e["id"]=f"r{i}"
+                    self.assert_json_batch_replay(b,edits,expected)
+        self.assertEqual(frames[False]["messages"],frames[True]["messages"])
+        self.assertNotEqual(frames[False]["policy_digest"],frames[True]["policy_digest"])
+        self.assertEqual(frames[False]["base"],frames[True]["base"])
+
+    def test_fixed_json_batch_exact_encoded_boundary(self):
+        # 64 members, 4085 characters each, with the actual empty-root
+        # renderer's spaces and separators, is exactly one byte over cap.
+        # Reduce only the final required constant by one byte to fit exactly.
+        b,edits=self.json_batch(64,value="x"*4085)
+        expected=packed({r["path"][0]:e["value"] for r,e in zip(b["policy"]["rules"],edits)})+b"\n"
+        self.assertEqual(len(expected),262145)
+        with self.assertRaisesRegex(ValueError,"bounded bytes required"):
+            run("frame",b)
+        b["policy"]["shapes"]["short"]={"const":"y"*4084}
+        b["policy"]["rules"][-1]["shape"]="short";edits[-1]["value"]="y"*4084
+        expected=packed({r["path"][0]:e["value"] for r,e in zip(b["policy"]["rules"],edits)})+b"\n"
+        self.assertEqual(len(expected),262144)
+        self.assert_json_batch_replay(b,edits,{"p.json":expected})
+
     def test_required_integer_overflow_refused_before_model_frame(self):
         def check(bundle, reason):
             before=copy.deepcopy(bundle)

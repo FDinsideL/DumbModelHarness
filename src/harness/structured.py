@@ -134,6 +134,20 @@ def compile_policy(policy, base):
     require(set(formats) == {r["file"] for r in rules}, "each policy file needs a rule")
     canonical = json.dumps(policy, sort_keys=True, ensure_ascii=True, separators=(",",":"), allow_nan=False).encode()
     require(len(canonical) <= 131072, "structured policy exceeds 128 KiB")
+    # Only complete JSON scalar-const files have a known exact render here.
+    # A flexible rule can shrink its file, so never test a fixed subset of it.
+    fixed = {f: [] for f, fmt in formats.items() if fmt == "json"}
+    for r in rules:
+        f = r["file"]
+        if f not in fixed:
+            continue
+        spec = shapes[r["shape"]]
+        if keys(spec, ("const",)):
+            fixed[f].append((tuple(r["path"]), r["op"], spec["const"]))
+        else:
+            del fixed[f]
+    for f, edits in fixed.items():
+        codec.render(base.files[f].data, formats[f], edits)
     return hashed(b"weak-harness-structured-policy-v1\0"+canonical), rules
 
 
