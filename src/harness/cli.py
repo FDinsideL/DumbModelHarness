@@ -50,7 +50,8 @@ def _args(argv):
         sub.add_argument("--contract",required=True,type=Path,help="trusted, owner-provided JSON contract")
         sub.add_argument("--out",type=Path,help="new output directory, strictly outside the input project")
         if action in ("diff-frame","import-diff"):
-            sub.add_argument("--file",required=True,action="append",dest="diff_paths",help="owner-selected full writable file; repeatable; 32 KiB total")
+            sub.add_argument("--file",required=True,action="append",dest="diff_paths",help="owner-selected full writable file; repeatable; 32 KiB total with context")
+            sub.add_argument("--context-file",action="append",default=[],dest="diff_context_paths",help="explicit owner-granted full read-only context file; repeatable; no edit grant")
             sub.add_argument("--from-patch",type=Path,help="retained canonical patch relative to captured original")
             sub.add_argument("--candidate-digest",help="required with --from-patch")
             if action=="import-diff":
@@ -386,11 +387,11 @@ def main(argv=None):
                 if current.digest!=args.candidate_digest:
                     raise ValueError("stale retained candidate for diff frame")
             if args.command=="diff-frame":
-                payload=diff_packet.render(base,current,contract,args.diff_paths)
+                payload=diff_packet.render(base,current,contract,args.diff_paths,context_paths=args.diff_context_paths)
                 result=engine._answer("unverified","complete_file_diff_frame",base,contract,"not_executed",candidate=current.digest,observed_checks=0,**payload)
             else:
                 data=_regular_text(args.action,24000).encode("utf8")
-                payload=diff_packet.submit(base,current,contract,args.diff_paths,args.frame_digest,data)
+                payload=diff_packet.submit(base,current,contract,args.diff_paths,args.frame_digest,data,context_paths=args.diff_context_paths)
                 result=engine._answer("unverified","diagnostic_proposal_only",base,contract,"not_executed",observed_checks=0,**payload)
         elif args.command == "find":
             from .source_context import find_context

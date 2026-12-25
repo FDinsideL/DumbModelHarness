@@ -67,6 +67,37 @@ class NativeWire(unittest.TestCase):
   q=json.loads(self.c.read_bytes());q['change_obligations']=['user'];self.c.write_text(json.dumps(q))
   rc,r=self.cmd('diff-frame',*self.common);self.assertEqual(rc,3);self.assertNotIn('messages',r)
 
+ def test_explicit_readonly_context_cli_retained_and_bound(self):
+  guide='format=blue\r\nstyle=new\r\nlabel=규칙'.encode('utf8')
+  (self.repo/'guard.py').write_bytes(guide);(self.repo/'b.py').write_bytes(b'style=old\n')
+  contract=json.loads(self.c.read_bytes());contract['scope']['read_paths'].append('b.py');contract['scope']['edit_paths'].append('b.py')
+  self.c.write_text(json.dumps(contract));base=w.capture(self.repo,['a.py','b.py','guard.py'],['a.py','b.py'])
+  common=['--repo',str(self.repo),'--contract',str(self.c)]
+  a=[*common,'--file','a.py','--context-file','guard.py']
+  rc,f=self.cmd('diff-frame',*a);self.assertEqual(rc,0,f)
+  self.assertEqual(f['status'],'unverified');self.assertEqual(f['source_bytes'],len(self.orig)+len(guide))
+  self.assertEqual(f['context_files'],[dict(path='guard.py',bytes=len(guide),mode=base.files['guard.py'].mode,
+                                          sha256=sha256(guide).hexdigest(),role='read_only')])
+  self.assertTrue(f['messages'][1]['content'].endswith(guide.decode()))
+  rc,x=self.cmd('import-diff',*common,'--file','a.py','--frame-digest',f['frame_digest'],'--action',str(self.raw))
+  self.assertEqual(rc,3,x);self.assertNotIn('diagnostic_patch',x)
+  rc,r=self.cmd('import-diff',*a,'--frame-digest',f['frame_digest'],'--action',str(self.raw))
+  self.assertEqual(rc,0,r);self.assertEqual((r['observed_checks'],r['original_written']),(0,False))
+  cur=w.apply_patch(base,r['diagnostic_patch']);self.assertEqual(cur.files['a.py'].data,b'one\r\nblue\r\nlast\r\n')
+  prior=self.root/'retained.diff';prior.write_bytes(r['diagnostic_patch'].encode())
+  b=[*common,'--file','b.py','--context-file','guard.py','--from-patch',str(prior),'--candidate-digest',r['candidate']]
+  rc,g=self.cmd('diff-frame',*b);self.assertEqual(rc,0,g);self.assertEqual(g['context_files'],f['context_files'])
+  self.raw.write_bytes(b'--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-style=old\n+style=new\n')
+  rc,x=self.cmd('import-diff',*b,'--frame-digest',f['frame_digest'],'--action',str(self.raw))
+  self.assertEqual(rc,3,x);self.assertNotIn('diagnostic_patch',x)
+  rc,r2=self.cmd('import-diff',*b,'--frame-digest',g['frame_digest'],'--action',str(self.raw))
+  self.assertEqual(rc,0,r2);self.assertEqual((r2['observed_checks'],r2['original_written']),(0,False))
+  final=w.apply_patch(base,r2['diagnostic_patch']);self.assertEqual(final.files['b.py'].data,b'style=new\n')
+  self.assertEqual(final.files['a.py'],cur.files['a.py']);self.assertEqual(final.files['guard.py'],base.files['guard.py'])
+  self.assertEqual(w.apply_patch(final,w.patch(final,cur)),cur);self.assertEqual(w.apply_patch(final,w.patch(final,base)),base)
+  self.assertEqual(w.capture(self.repo,['a.py','b.py','guard.py'],['a.py','b.py']),base)
+
+
 class DirectDiffPacket(unittest.TestCase):
     def setUp(self):
         self.base=w.Snapshot({
@@ -142,6 +173,120 @@ class DirectDiffPacket(unittest.TestCase):
         bad=w.Snapshot({**self.current.files,'guide.py':w.FileEntry(b'guide\n',0o640)},self.current.editable)
         with self.assertRaisesRegex(w.ScopeDenied,'owner_region_snapshot_scope_or_mode_changed'):
             diff_packet.render(self.base,bad,contract,self.paths)
+
+
+class ExplicitReadOnlyContext(unittest.TestCase):
+    def setUp(self):
+        self.a=b'color=red\r\nstable=A\r\n'
+        self.b=b'style=old\nstable=B\n'
+        self.guide='format=blue\r\nstyle=new\r\nlabel=규칙'.encode('utf8')
+        self.base=w.Snapshot({'a.txt':w.FileEntry(self.a,0o640),'b.txt':w.FileEntry(self.b,0o755),
+                              'guide.txt':w.FileEntry(self.guide,0o444),'note.txt':w.FileEntry(b'note\n',0o400)},
+                             frozenset(('a.txt','b.txt')))
+        self.contract=Contract.from_request('Use the guide to change color and style.',
+                  read_paths=list(self.base.files),edit_paths=sorted(self.base.editable))
+        self.a_patch=b'--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-color=red\r\n+color=blue\r\n'
+        self.b_patch=b'--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-style=old\n+style=new\n'
+        self.guide_patch=b'--- a/guide.txt\n+++ b/guide.txt\n@@ -1 +1 @@\n-format=blue\r\n+format=red\r\n'
+
+    def test_explicit_context_frame_and_retained_cumulative(self):
+        base,c=self.base,self.contract
+        legacy=diff_packet.render(base,base,c,['a.txt'])
+        self.assertEqual(legacy,diff_packet.render(base,base,c,['a.txt'],context_paths=[]))
+        self.assertNotIn('context_files',legacy)
+        self.assertNotIn(self.guide.decode(),legacy['messages'][1]['content'])
+        f=diff_packet.render(base,base,c,['a.txt'],context_paths=['guide.txt'])
+        self.assertEqual(f['files'],legacy['files'])
+        self.assertEqual(f['context_files'],[dict(path='guide.txt',bytes=len(self.guide),mode=0o444,
+                         sha256=sha256(self.guide).hexdigest(),role='read_only')])
+        self.assertIn('READ-ONLY CONTEXT FILE "guide.txt"',f['messages'][1]['content'])
+        self.assertTrue(f['messages'][1]['content'].endswith(self.guide.decode()))
+        self.assertEqual(f['source_bytes'],len(self.a)+len(self.guide))
+        self.assertEqual(f['prompt_bytes'],sum(len(x['content'].encode()) for x in f['messages']))
+        self.assertNotEqual(f['frame_digest'],legacy['frame_digest'])
+        r=diff_packet.submit(base,base,c,['a.txt'],f['frame_digest'],self.a_patch,context_paths=['guide.txt'])
+        cur=w.apply_patch(base,r['diagnostic_patch'])
+        self.assertEqual(cur.files['a.txt'],w.FileEntry(b'color=blue\r\nstable=A\r\n',0o640))
+        self.assertEqual(cur.files['b.txt'],base.files['b.txt'])
+        self.assertEqual(cur.files['guide.txt'],base.files['guide.txt'])
+        f2=diff_packet.render(base,cur,c,['b.txt'],context_paths=['guide.txt'])
+        self.assertNotEqual(f2['frame_digest'],f['frame_digest'])
+        self.assertEqual(f2['context_files'],f['context_files'])
+        r2=diff_packet.submit(base,cur,c,['b.txt'],f2['frame_digest'],self.b_patch,context_paths=['guide.txt'])
+        final=w.apply_patch(base,r2['diagnostic_patch'])
+        self.assertEqual(final.files['a.txt'],cur.files['a.txt'])
+        self.assertEqual(final.files['b.txt'],w.FileEntry(b'style=new\nstable=B\n',0o755))
+        for p in ('guide.txt','note.txt'):
+            self.assertEqual(final.files[p],base.files[p])
+        self.assertEqual(final.digest,r2['candidate'])
+        self.assertEqual(w.apply_patch(final,w.patch(final,cur)),cur)
+        self.assertEqual(w.apply_patch(final,w.patch(final,base)),base)
+        for report in (r,r2):
+            self.assertEqual(report['hunk_receipt']['observed_checks'],0)
+            self.assertFalse(report['hunk_receipt']['original_written'])
+        self.assertEqual(r2['hunk_receipt']['file_modes'],{'b.txt':0o755})
+
+    def test_context_selection_pin_and_edit_scope(self):
+        base,c=self.base,self.contract
+        for paths in (['guide.txt','guide.txt'],['a.txt'],['b.txt'],['outside.txt'],[[]]):
+            with self.subTest(paths=paths):
+                with self.assertRaisesRegex(ValueError,'distinct owner read-only context paths required'):
+                    diff_packet.render(base,base,c,['a.txt'],context_paths=paths)
+        with self.assertRaisesRegex(ValueError,'distinct fully authorized writable paths required'):
+            diff_packet.render(base,base,c,[],context_paths=['guide.txt'])
+        with self.assertRaisesRegex(ValueError,'distinct fully authorized writable paths required'):
+            diff_packet.render(base,base,c,['guide.txt'])
+        contexts=['guide.txt','note.txt']
+        f=diff_packet.render(base,base,c,['a.txt'],context_paths=contexts)
+        reversed_frame=diff_packet.render(base,base,c,['a.txt'],context_paths=list(reversed(contexts)))
+        self.assertEqual([x['path'] for x in reversed_frame['context_files']],list(reversed(contexts)))
+        self.assertNotEqual(f['frame_digest'],reversed_frame['frame_digest'])
+        for changed in ([],['guide.txt'],list(reversed(contexts))):
+            with self.assertRaisesRegex(ValueError,'stale or mismatched full-file frame digest'):
+                diff_packet.submit(base,base,c,['a.txt'],f['frame_digest'],self.a_patch,context_paths=changed)
+        for patch in (self.guide_patch,self.b_patch):
+            with self.assertRaisesRegex(w.WorkspaceError,'ungranted or repeated file'):
+                diff_packet.submit(base,base,c,['a.txt'],f['frame_digest'],patch,context_paths=contexts)
+        for entry in (w.FileEntry(self.guide+b'!',0o444),w.FileEntry(self.guide,0o644)):
+            drift=w.Snapshot({**base.files,'guide.txt':entry},base.editable)
+            with self.assertRaisesRegex(ValueError,'protected input changed'):
+                diff_packet.render(base,drift,c,['a.txt'],context_paths=contexts)
+            with self.assertRaisesRegex(ValueError,'protected input changed'):
+                diff_packet.submit(base,drift,c,['a.txt'],f['frame_digest'],self.a_patch,context_paths=contexts)
+
+    def test_combined_context_existing_exact_caps(self):
+        parts={'a.txt':w.FileEntry(b'x\n',0o644),**{f'g{i}.txt':w.FileEntry(b'x\n',0o444) for i in range(8)}}
+        base=w.Snapshot(parts,frozenset(('a.txt',)))
+        c=Contract.from_request('Bound complete display.',read_paths=list(parts),edit_paths=['a.txt'])
+        contexts=list(parts)[1:]
+        exact=diff_packet.render(base,base,c,['a.txt'],context_paths=contexts[:7])
+        self.assertEqual(len(exact['files'])+len(exact['context_files']),8)
+        with self.assertRaisesRegex(ValueError,'complete file selection limit exceeded'):
+            diff_packet.render(base,base,c,['a.txt'],context_paths=contexts)
+        guide=(b'x'*4095+b'\n')*7+b'x'*4093+b'\n'
+        for extra in (b'',b'x'):
+            parts={'a.txt':w.FileEntry(b'x\n',0o644),'g.txt':w.FileEntry(guide+extra,0o444)}
+            s=w.Snapshot(parts,frozenset(('a.txt',)))
+            c=Contract.from_request('Bound complete display.',read_paths=list(parts),edit_paths=['a.txt'])
+            if extra:
+                with self.assertRaisesRegex(ValueError,'complete source display limit exceeded'):
+                    diff_packet.render(s,s,c,['a.txt'],context_paths=['g.txt'])
+            else:
+                self.assertEqual(diff_packet.render(s,s,c,['a.txt'],context_paths=['g.txt'])['source_bytes'],32768)
+        parts={'a.txt':w.FileEntry(b'x\n',0o644),'g.txt':w.FileEntry(b'guide\n',0o444)}
+        s=w.Snapshot(parts,frozenset(('a.txt',)))
+        def context(intent):
+            return Contract.from_request(intent,read_paths=list(parts),edit_paths=['a.txt'])
+        small=diff_packet.render(s,s,context('x'),['a.txt'],context_paths=['g.txt'])
+        n=diff_packet.MAX_FRAME-small['prompt_bytes']+1
+        full=context('x'*n)
+        f=diff_packet.render(s,s,full,['a.txt'],context_paths=['g.txt'])
+        self.assertEqual(f['prompt_bytes'],65536)
+        over=context('x'*(n+1))
+        with self.assertRaisesRegex(ValueError,'complete model frame exceeds byte limit'):
+            diff_packet.render(s,s,over,['a.txt'],context_paths=['g.txt'])
+        with self.assertRaisesRegex(ValueError,'complete model frame exceeds byte limit'):
+            diff_packet.submit(s,s,over,['a.txt'],f['frame_digest'],b'--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-x\n+y\n',context_paths=['g.txt'])
 
 
 class StaticPublicCaseProjection(unittest.TestCase):
