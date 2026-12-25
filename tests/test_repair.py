@@ -1,11 +1,14 @@
 """Repair handoff/in-memory composition; synthetic observations explicitly identified."""
+from contextlib import redirect_stdout
 from dataclasses import replace
+from io import StringIO
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 import unittest
 
-from harness import engine as e, execution, repair, verify as v, workspace as w
+from harness import cli, engine as e, execution, repair, verify as v, workspace as w
 from harness.contract import load_contract
 
 HERE=Path(__file__).resolve().parents[1]
@@ -56,6 +59,31 @@ class RepairTests(unittest.TestCase):
         for action in [self.act.replace("v1:s1","v0:s1"), json.dumps({"action":"decline","reason":"no"})]:
             with self.assertRaises(ValueError):
                 repair.compose(self.b,self.c,self.first,[],action,self.b.digest,self.c.digest,self.bad.digest)
+
+    def test_case_free_retained_proposal_cli_refuses_without_a_patch(self):
+        contract=self.c.revise(cases=[])
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp); repo=root/"repo"; repo.mkdir()
+            source=repo/"csvjson.py"; entry=self.b.files["csvjson.py"]
+            source.write_bytes(entry.data); source.chmod(entry.mode)
+            spec=root/"contract.json"; spec.write_text(contract.canonical_json())
+            prior=root/"prior.diff"; prior.write_text(self.first)
+            action=root/"action.json"; action.write_text(json.dumps({"action":"propose","edits":[
+                {"span":"v1:s1","old":'sorted(args.columns.split(","))',"new":'args.columns.split(",")'}]}))
+            common=["propose","--repo",str(repo),"--contract",str(spec),
+                    "--action",str(action),"--from-patch",str(prior)]
+            for candidate,reason in ((self.bad.digest,"declared case"),("0"*64,"stale prior candidate digest")):
+                with self.subTest(candidate=candidate):
+                    out=StringIO()
+                    with redirect_stdout(out):
+                        rc=cli.main(common+["--base-digest",self.b.digest,"--contract-digest",contract.digest,
+                                            "--candidate-digest",candidate])
+                    report=json.loads(out.getvalue())
+                    self.assertEqual((rc,report["status"],report["original_written"]),(3,"unverified",False))
+                    self.assertIn(reason,report["reason"])
+                    self.assertNotIn("diagnostic_patch",report)
+                    self.assertNotIn("patch",report)
+            self.assertEqual(w.capture(repo,contract.read_paths,contract.edit_paths),self.b)
 
     def test_profile_needs_real_outputs_and_preservation(self):
         execution.validate_profile(self.b,self.c)
