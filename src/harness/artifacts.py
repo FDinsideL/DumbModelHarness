@@ -36,6 +36,52 @@ def _check_outside(fd, repo):
         raise ValueError("result directory is inside the input project or no longer available")
 
 
+def _check_parent(parent, repo):
+    _check_outside(parent, repo)
+    st = os.fstat(parent)
+    if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) & 0o022:
+        raise ValueError("use a private, owned output parent directory")
+
+
+def _stage_identity(st):
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) & 0o077:
+        raise ValueError("private output directory required")
+    return st.st_dev, st.st_ino, st.st_ctime_ns
+
+
+def _open_stage(parent, name, repo):
+    # mkdir has no returned fd. Observe the new entry in the private, owned
+    # parent; this is not protection against an arbitrary same-UID name swap.
+    def identity():
+        return _stage_identity(os.stat(name, dir_fd=parent, follow_symlinks=False))
+
+    try:
+        created = identity()
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"stage cleanup incomplete: {exc}") from exc
+    try:
+        child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY | os.O_CLOEXEC, dir_fd=parent)
+    except OSError as exc:
+        try:
+            _check_parent(parent, repo)
+            if identity() != created:
+                raise ValueError("staging directory changed")
+            # Empty only, never unlink contents or search for another stage.
+            os.rmdir(name, dir_fd=parent)
+        except (OSError, ValueError) as cleanup:
+            raise RuntimeError(f"stage cleanup incomplete; open failed: {exc}; cleanup: {cleanup}") from exc
+        raise
+    try:
+        if _stage_identity(os.fstat(child)) != created:
+            raise ValueError("staging directory changed")
+    except BaseException as exc:
+        os.close(child)
+        if isinstance(exc, (OSError, ValueError)):
+            raise RuntimeError(f"stage cleanup incomplete: {exc}") from exc
+        raise
+    return child
+
+
 def _rename_new(parent, stage, dest):
     # os.rename can silently replace *empty directories* on POSIX. Never use
     # a separate existence check as a fallback for atomic no-replace.
@@ -91,17 +137,11 @@ def publish(path, data, repo):
     files = _contents(data)
     parent = _dirfd(path.parent)
     try:
-        _check_outside(parent, repo)
-        st = os.fstat(parent)
-        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) & 0o022:
-            raise ValueError("use a private, owned output parent directory")
+        _check_parent(parent, repo)
         stage = prefix + secrets.token_hex(16)
         os.mkdir(stage, mode=0o700, dir_fd=parent)
-        child = os.open(stage, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY | os.O_CLOEXEC, dir_fd=parent)
+        child = _open_stage(parent, stage, repo)
         try:
-            st = os.fstat(child)
-            if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) & 0o077:
-                raise ValueError("private output directory required")
             for name, buf in files.items():
                 _check_outside(child, repo)
                 _put(child, name, buf)

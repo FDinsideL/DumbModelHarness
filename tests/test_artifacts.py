@@ -1,4 +1,5 @@
 """Native CLI output commit boundary; own temporary files and trusted fixtures only."""
+import errno
 import hashlib
 import json
 import os
@@ -9,8 +10,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from harness import workspace
+from harness import artifacts, workspace
 
 ROOT = Path(__file__).resolve().parents[1]
 EX = ROOT / "examples" / "csvjson"
@@ -79,6 +82,120 @@ class AtomicArtifactsTests(unittest.TestCase):
         for f in self.dest.iterdir():
             self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(self.dest.stat().st_mode), 0o700)
+
+    def test_stage_open_error_keeps_original_error_and_retry_leaves_no_new_stage(self):
+        old = self.home / ".weak-harness-stage-old"
+        old.mkdir(mode=0o700)
+        propose = self.args[:-2]
+        frame = ["frame", "--all", "--repo", str(self.repo), "--contract", str(EX / "contract.json")]
+        for command in (propose, frame):
+            for code in (errno.EMFILE, errno.EACCES):
+                with self.subTest(command=command[0], errno=code):
+                    self.dest = self.home / f"{command[0]}-{code}"
+                    self.args = [*command, "--out", str(self.dest)]
+                    # Only wrap the artifact module's os; capability probes still
+                    # see the unmodified stdlib descriptor APIs.
+                    failed = self.cli(f"""
+class Fault:
+    def __getattr__(self, name):
+        return getattr(os, name)
+    def open(self, path, flags, *args, **kwargs):
+        if path.startswith('.weak-harness-stage-') and flags & os.O_DIRECTORY:
+            a.os = os
+            raise OSError({code}, 'stage open fault')
+        return os.open(path, flags, *args, **kwargs)
+a.os = Fault()
+""")
+                    self.assertEqual(failed.returncode, 3, failed)
+                    self.assertEqual(json.loads(failed.stdout)["reason"], f"[Errno {code}] stage open fault")
+                    self.assertFalse(self.dest.exists())
+                    self.assertEqual(list(self.home.glob(".weak-harness-stage-*")), [old])
+                    self.assertEqual(self.cli().returncode, 0)
+                    self.assertEqual(list(self.home.glob(".weak-harness-stage-*")), [old])
+                    if command is propose:
+                        self.assert_complete()
+                    else:
+                        self.assertEqual({p.name for p in self.dest.iterdir()}, {"report.json"})
+                        self.assertFalse(json.loads((self.dest / "report.json").read_bytes())["original_written"])
+
+    def test_uncertain_stage_open_cleanup_never_removes_an_entry(self):
+        # Model deterministic changes within our own fixture (not a race test).
+        for case in ("empty-replacement", "symlink", "nonempty", "mode", "uid", "parent",
+                     "stat-failed", "rmdir-failed", "initial-stat-failed", "opened-replacement"):
+            with self.subTest(case=case):
+                parent = self.home / case
+                parent.mkdir(mode=0o700)
+                stage = parent / ".weak-harness-stage-test"
+                saved = parent / "saved"
+                dest = parent / "output"
+                opening_error = OSError(errno.EMFILE, "stage open fault")
+
+                class Fault:
+                    failed = False
+                    def __getattr__(self, name):
+                        return getattr(os, name)
+
+                    def open(self, path, flags, *args, **kwargs):
+                        if path != stage.name:
+                            return os.open(path, flags, *args, **kwargs)
+                        self.failed = True
+                        if case in ("empty-replacement", "symlink", "opened-replacement"):
+                            stage.rename(saved)
+                            if case == "symlink":
+                                stage.symlink_to(saved)
+                            else:
+                                stage.mkdir(mode=0o700)
+                            if case == "opened-replacement":
+                                return os.open(path, flags, *args, **kwargs)
+                        elif case == "nonempty":
+                            (stage / "sentinel").write_bytes(b"keep")
+                        elif case == "mode":
+                            stage.chmod(0o755)
+                        elif case == "parent":
+                            parent.chmod(0o777)
+                        raise opening_error
+
+                    def stat(self, path, **kwargs):
+                        st = os.stat(path, **kwargs)
+                        if path == stage.name and case == "initial-stat-failed":
+                            raise OSError(errno.EIO, "stage stat fault")
+                        if self.failed and path == stage.name:
+                            if case == "stat-failed":
+                                raise OSError(errno.EIO, "stage stat fault")
+                            if case == "uid":
+                                return SimpleNamespace(st_mode=st.st_mode, st_uid=st.st_uid+1)
+                        return st
+
+                    def rmdir(self, path, **kwargs):
+                        if case == "rmdir-failed":
+                            raise OSError(errno.EACCES, "rmdir fault")
+                        return os.rmdir(path, **kwargs)
+
+                with patch.object(artifacts, "os", Fault()), patch.object(artifacts.secrets, "token_hex", return_value="test"):
+                    with self.assertRaisesRegex(RuntimeError, "cleanup incomplete") as error:
+                        artifacts.publish(dest, {}, self.repo)
+                if case not in ("initial-stat-failed", "opened-replacement"):
+                    self.assertIs(error.exception.__cause__, opening_error)
+                    self.assertIn(str(opening_error), str(error.exception))
+                self.assertFalse(dest.exists())
+                self.assertTrue(stage.exists())
+                if case in ("empty-replacement", "symlink", "opened-replacement"):
+                    self.assertTrue(saved.is_dir())
+                    self.assertEqual(list(stage.iterdir()), [])
+                    self.assertEqual(stage.is_symlink(), case == "symlink")
+                elif case == "nonempty":
+                    self.assertEqual((stage / "sentinel").read_bytes(), b"keep")
+
+    def test_stage_name_collision_stays_owned_by_first_creator(self):
+        stage = self.home / ".weak-harness-stage-existing"
+        stage.mkdir(mode=0o700)
+        before = stage.stat()
+        with patch.object(artifacts.secrets, "token_hex", return_value="existing"):
+            with self.assertRaises(FileExistsError):
+                artifacts.publish(self.dest, {}, self.repo)
+        self.assertTrue(os.path.samestat(stage.stat(), before))
+        self.assertEqual(list(stage.iterdir()), [])
+        self.assertFalse(self.dest.exists())
 
     def test_midwrite_error_cleans_stage_and_retry_succeeds(self):
         failed = self.cli("""
