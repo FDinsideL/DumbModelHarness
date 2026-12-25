@@ -55,7 +55,7 @@ jobs:
                    if line.strip() and not line.lstrip().startswith('#')]
           if not names or len(set(names)) != len(names):
               raise SystemExit('Empty or duplicate host test selectors')
-          expected_count = 495  # Review and update with the host selector roster.
+          expected_count = 499  # Review and update with the host selector roster.
           loader = unittest.TestLoader()
           suite = loader.loadTestsFromNames(names)
 

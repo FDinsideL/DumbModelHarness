@@ -24,12 +24,14 @@ def _validate(snapshot,literal,remaining,path,radius):
         raise ValueError("not a granted source path")
 
 
-def _scan(snapshot,literal,path,radius):
+def _scan(snapshot,literal,path,radius,*,display_allowance=None):
     """One physical-row search, shared by text lookup and advisory windows.
 
     Retain only the first six hit neighborhoods; all rows contribute to exact hit
     counts. Complete original byte offsets survive CRLF, CR, UTF-8 and EOF.
     """
+    if display_allowance is not None:
+        display_allowance = min(MAX_BYTES, display_allowance)
     table, matching, shortlist = {}, set(), []
     total_matches = oversize_hits = skipped = 0
     for p in ([path] if path is not None else sorted(snapshot.files)):
@@ -51,7 +53,8 @@ def _scan(snapshot,literal,path,radius):
             if matched:
                 total_matches += 1
                 oversize_hits += int(z-a>le.MAX_VIEW_BYTES)
-                if len(shortlist)<MAX_HITS:
+                if len(shortlist)<MAX_HITS and (
+                        display_allowance is None or b-a <= display_allowance):
                     shortlist.append(pair)
                     through = i+radius
                     for k,v in past:
@@ -72,7 +75,8 @@ def find_context(snapshot, literal, *, remaining, path=None, radius=2):
     """
     _validate(snapshot,literal,remaining,path,radius)
     cap = min(MAX_BYTES, remaining)
-    table,matching,shortlist,total_matches,_,skipped = _scan(snapshot,literal,path,radius)
+    table,matching,shortlist,total_matches,_,skipped = _scan(
+        snapshot,literal,path,radius,display_allowance=cap)
 
     def render(rows):
         n = len(rows & matching)
