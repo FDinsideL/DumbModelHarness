@@ -405,7 +405,7 @@ def main(argv=None):
                     raise ValueError("stale candidate for source lookup")
             if args.suggest_windows:
                 from .source_context import suggest_windows
-                advisory,charged=suggest_windows(view,contract,args.literal,path=args.path,remaining=args.remaining_bytes)
+                advisory,charged=suggest_windows(view,contract,args.literal,path=args.path,remaining=args.remaining_bytes,original=base)
                 result=engine._answer("unverified","literal_window_advice",base,contract,"not_executed",
                                       candidate=view.digest,advisory=advisory,display_bytes=charged,observed_checks=0)
             else:

@@ -3,7 +3,7 @@ from collections import deque
 from hashlib import sha256
 import json
 
-from .workspace import Snapshot, _text
+from .workspace import Snapshot, _text, enforce_regions
 from .contract import Contract
 from . import line_edits as le
 
@@ -107,18 +107,23 @@ def find_context(snapshot, literal, *, remaining, path=None, radius=2):
     return render(shown)
 
 
-def suggest_windows(snapshot,contract,literal,*,remaining=MAX_BYTES,path=None,radius=2):
+def suggest_windows(snapshot,contract,literal,*,remaining=MAX_BYTES,path=None,radius=2,original=None):
     """Metadata-only advisory coordinates, not source, an edit grant, or fault localization.
 
     Returned byte charge covers the compact ASCII JSON advisory itself, not the
     enclosing CLI report; source is copied zero times. Select windows explicitly
     and request a fresh ordinary sparse frame. Recheck snapshot/contract/file
     identities; after a revision, recalculate rather than trust old coordinates.
+    A retained owner-region lookup needs its exact original snapshot.
     """
     _validate(snapshot,literal,remaining,path,radius)
     if (type(contract) is not Contract or set(snapshot.files)!=set(contract.read_paths)
             or snapshot.editable!=frozenset(contract.edit_paths)):
         raise ValueError("source lookup contract scope differs")
+    # Bind scoped advice to the same original/current grant as sparse frames.
+    # Without an explicit original, scoped input must itself match the owner pin.
+    regions={r["path"]:(r["current_start"],r["current_stop"]) for r in
+             enforce_regions(snapshot if original is None else original,snapshot,contract)}
     cap=min(MAX_BYTES,remaining)
     table,matching,shortlist,total,oversize,skipped=_scan(snapshot,literal,path,radius)
     supported={}
@@ -170,9 +175,15 @@ def suggest_windows(snapshot,contract,literal,*,remaining=MAX_BYTES,path=None,ra
             a,z=table[p,lo][1],table[p,hi][2]
             e=snapshot.files[p]
             raw=e.data[a:z];raw_total+=len(raw)
+            writable=p in snapshot.editable
+            if regions:
+                # Positive disjointness only: touching an interval (including
+                # an insertion point) remains eligible in the sparse renderer.
+                bounds=regions.get(p)
+                writable=writable and bounds is not None and not (z<bounds[0] or a>bounds[1])
             items.append(dict(path=p,first=lo+1,last=hi+1,start=a,stop=z,bytes=len(raw),
                               sha256=sha256(raw).hexdigest(),file_sha256=digests[p],
-                              mode=e.mode,writable=p in snapshot.editable,
+                              mode=e.mode,writable=writable,
                               hit_rows=[i+1 for i in range(lo,hi+1) if (p,i) in matching]))
         shown=len(chosen & matching)
         context_cut=any(k not in chosen and k not in matching for k in table)

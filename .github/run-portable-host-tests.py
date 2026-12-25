@@ -52,6 +52,9 @@ ROSTER = (
     'test_structured_render.TestStructuredRendering.test_toml_new_global_with_pragma_and_eof',
     'test_structured_render.TestStructuredRendering.test_toml_unsupported_forms_fail_closed',
     'test_owner_regions.WholeContractRegionTests.test_sparse_disjoint_regions_readonly_in_memory',
+    'test_advisory_windows.Advice.test_scoped_original_windows_and_exact_budget',
+    'test_advisory_windows.Advice.test_scoped_insertion_and_retained_deletion_touch',
+    'test_advisory_windows.Advice.test_scoped_retained_requires_exact_original',
     'test_workspace.PortableWorkspaceTests.test_unicode_in_memory_is_platform_independent',
     'test_workspace.PortableWorkspaceTests.test_unsupported_live_capture_does_not_disable_core_or_open_paths',
     'test_contract.ContractTests.test_platform_without_descriptor_keeps_in_memory_api',
@@ -140,7 +143,7 @@ def test_ids(group):
 def run_roster():
     loader = unittest.TestLoader()
     suite = loader.loadTestsFromNames(ROSTER)
-    if loader.errors or len(ROSTER) != 50 or len(set(ROSTER)) != 50:
+    if loader.errors or len(ROSTER) != 53 or len(set(ROSTER)) != 53:
         raise SystemExit("Invalid reviewed portable roster")
     if tuple(test_ids(suite)) != ROSTER:
         raise SystemExit("Portable test discovery did not match the exact reviewed roster")
