@@ -301,6 +301,77 @@ class Advice(unittest.TestCase):
         self.assertEqual(s.files['a.txt'].data, raw)
 
 
+    def test_advisory_skips_definitely_oversized_physical_seed_rows(self):
+        giant = b'needle'+b'x'*8192+b'\n'
+        crlf = b'needle'+b'x'*(8191-6)+b'\r\n'
+        small = b'needle useful\n'
+        eof = 'needle 유용'.encode()
+        self.assertEqual((len(giant),len(crlf),len(small),len(eof)),(8199,8193,14,13))
+
+        def check(parts, groups, total, oversized, *, editable=('a.txt',),
+                  radius=0, path=None, region=None, unrenderable=0, context_cut=False):
+            files = {p:b''.join(rows) for p,rows in parts.items()}
+            s,c = fixture(files,editable) if region is None else scoped_fixture(files,*region)
+            before = (s.digest,c.digest,tuple(s.files.items()),s.editable)
+            items = []
+            for p,lo,hi,hits,writable in groups:
+                a,z = sum(map(len,parts[p][:lo-1])),sum(map(len,parts[p][:hi]))
+                e = s.files[p]
+                items.append(dict(path=p,first=lo,last=hi,start=a,stop=z,bytes=z-a,
+                                  sha256=sha(e.data[a:z]),file_sha256=e.digest,mode=e.mode,
+                                  writable=writable,hit_rows=hits))
+            shown = sum(len(w['hit_rows']) for w in items)
+            expected = dict(advisory_only=True,snapshot=s.digest,contract=c.digest,
+                            literal_sha256=sha(b'needle'),path=path,radius=radius,
+                            matching_lines=total,ambiguous=total>1,oversize_hits=oversized,
+                            unrenderable_seed_hits=unrenderable,windows=items,
+                            suggested_source_bytes=sum(w['bytes'] for w in items),
+                            represented_matches=shown,context_truncated=context_cut,
+                            truncated=shown<total or context_cut)
+            opts = {} if radius==2 else {'radius':radius}
+            actual,n = suggest_windows(s,c,'needle',path=path,**opts)
+            self.assertEqual((actual,n),(expected,len(compact(expected))))
+            self.assertLessEqual(n,4096)
+            self.assertLessEqual(actual['suggested_source_bytes'],32768)
+            self.assertLessEqual(len(actual['windows']),16)
+            self.assertTrue(all(w['bytes']<=8192 for w in items))
+            self.assertNotIn(b'needle',compact(actual))
+            self.assertNotIn(b'view_id',compact(actual))
+            if any(w['writable'] for w in items):
+                frame = range_packet.render(s,s,c,[(w['path'],w['first'],w['last']) for w in items])
+                self.assertEqual(frame['source_bytes'],expected['suggested_source_bytes'])
+                self.assertEqual(len(frame['view_ids']),sum(w['writable'] for w in items))
+                for w,rendered in zip(items,frame['windows'],strict=True):
+                    self.assertEqual({k:v for k,v in w.items() if k!='hit_rows'},
+                                     {k:rendered[k] for k in w if k!='hit_rows'})
+            self.assertEqual((s.digest,c.digest,tuple(s.files.items()),s.editable),before)
+
+        simple = {'a.txt':[giant]*6+[small]}
+        cases = [
+            ('later LF',simple,[('a.txt',7,7,[7],True)],7,6,{}),
+            ('default-radius context',{'a.txt':[giant]*6+[b'before\n',small,b'after\n']},
+             [('a.txt',7,9,[8],True)],7,6,{'radius':2}),
+            ('CRLF one byte over and UTF-8 EOF',{'a.txt':[crlf]*6+[eof]},
+             [('a.txt',7,7,[7],True)],7,6,{}),
+            ('sorted paths',{'a.txt':[giant]*6,'b.txt':[small]},
+             [('b.txt',1,1,[1],True)],7,6,{'editable':('b.txt',)}),
+            ('explicit path',{'a.txt':[giant]*6,'b.txt':[small]},
+             [],6,6,{'editable':('b.txt',),'path':'a.txt'}),
+            ('scoped disjoint',simple,[('a.txt',7,7,[7],False)],7,6,{'region':(0,len(giant))}),
+            ('scoped granted',simple,[('a.txt',7,7,[7],True)],7,6,
+             {'region':(6*len(giant),6*len(giant)+len(small))}),
+            ('all overlong',{'a.txt':[giant]*6},[],6,6,{}),
+            ('exact boundary and aggregate cap',{'a.txt':[b'needle'+b'x'*8185+b'\n']*6+[small]},
+             [('a.txt',i,i,[i],True) for i in range(1,5)],7,0,{}),
+            ('unsupported seeds are not generalized backfill',
+             {'a.txt':[b'needle\0\n']*6,'b.txt':[small]},[],7,0,
+             {'editable':('b.txt',),'unrenderable':6}),
+        ]
+        for name,parts,groups,total,oversized,opts in cases:
+            with self.subTest(case=name):
+                check(parts,groups,total,oversized,**opts)
+
+
 class NativeAdviceCLI(unittest.TestCase):
     def test_scoped_original_and_retained_cli_windows(self):
         with tempfile.TemporaryDirectory() as t:

@@ -139,9 +139,11 @@ byte offsets, exact source/file SHA-256, mode, owner-scope writable flag, and
 matching-row counts. It does not show source text, issue range IDs, run code, or
 authorize editing. Read-only windows are context only. Literal matches are not a
 semantic diagnosis; repeated terms, unrenderable/overlong rows and truncated
-context are explicitly reported. The first six exact matching lines are considered
-in deterministic path/row order, complete rows only (at most 8 KiB/200 lines per
-suggested window, 32 KiB total). The compact advisory JSON itself is charged to
+context are explicitly reported. In deterministic path/row order, consider the first
+six exact matching rows whose complete physical row (including its terminator, if
+any) fits the 8 KiB per-window limit. Overlong matches still count but do not use a
+shortlist slot. Use complete rows only (at most 8 KiB/200 lines per suggested window,
+32 KiB total). The compact advisory JSON itself is charged to
 the existing 4 KiB --remaining-bytes allowance. This is not a cumulative model
 budget or token count. Normal text find and existing edit/check routes are
 unchanged. For small lookups the metadata can cost more than text; use ordinary find when the actual snippet is more useful. The caller alone chooses which windows become actual views, and must
