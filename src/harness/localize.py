@@ -3,6 +3,7 @@
 No import or execution of subject modules. All reported line numbers are inclusive
 and 1-based, against the caller's current immutable snapshot.
 """
+import __future__
 import ast
 import builtins
 import io
@@ -38,7 +39,7 @@ def _module(path):
 
 
 def _parse(data):
-    if type(data) is not bytes or not 0 < len(data) <= _MAX_MODULE or b"\0" in data:
+    if type(data) is not bytes or len(data) > _MAX_MODULE or b"\0" in data:
         return None
     try:
         text = data.decode("utf-8-sig")
@@ -183,6 +184,8 @@ def _index(path,mod):
     # One unambiguous top-level binding. Assignments/rebindings and conditional
     # definitions are not guessed. Aliases describe lexical source only.
     bindings = {}
+    initializer = path.endswith("/__init__.py")
+    opaque = False
     def add(name, target):
         bindings[name] = None if name in bindings else target
     for s in mod.body:
@@ -190,7 +193,7 @@ def _index(path,mod):
             origin = _from_module(path,s)
             for a in s.names:
                 if a.name == "*":
-                    return {}
+                    return None
                 add(a.asname or a.name,("from",origin,a.name) if origin else None)
         elif isinstance(s,ast.Import):
             for a in s.names:
@@ -198,11 +201,113 @@ def _index(path,mod):
         else:
             target = ("def",s) if isinstance(s,ast.FunctionDef) and not s.decorator_list else None
             for n in _walk([s]):
+                if initializer and (
+                        isinstance(n, (ast.Call, ast.ClassDef))
+                        or isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.decorator_list
+                        or isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del))):
+                    # Obvious eager effects can mutate a package's attributes
+                    # beyond the lexical binding map. Do not claim absence.
+                    opaque = True
                 for name in _bound(n):
                     if name == "*":
-                        return {}
+                        return None
                     add(name,target if n is s else None)
-    return bindings
+    return bindings,opaque
+
+
+def _initializer_context_ok(mod, package_depth):
+    """Reject obvious context-invalid ASTs without compiling subject source.
+
+    This is deliberately not a general compiler-legality or importability test.
+    The AST was already parsed under the ordinary localizer node/depth budgets.
+    """
+    future_prefix = set()
+    prefix = True
+    for i, stmt in enumerate(mod.body):
+        if (i == 0 and isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)):
+            continue
+        if isinstance(stmt, ast.ImportFrom) and stmt.level == 0 and stmt.module == "__future__":
+            if not prefix or any(a.name not in __future__.all_feature_names for a in stmt.names):
+                return False
+            future_prefix.add(stmt)
+        else:
+            prefix = False
+
+    # (node, current scope, inside loop body, enclosing function count).
+    # Function bodies/decorators/defaults are never executed or used as leads
+    # by this check. Only context validity, not binding resolution, is assessed.
+    todo = [(stmt, "module", False, 0) for stmt in reversed(mod.body)]
+    functions = ("function", "async")
+    async_expressions = ("async", "generator", "async-comp")
+    while todo:
+        n, scope, loop, outer = todo.pop()
+        if isinstance(n, ast.ImportFrom):
+            if n.level == 0 and n.module == "__future__" and n not in future_prefix:
+                return False
+            if scope == "module" and n.level > package_depth:
+                return False
+            if scope != "module" and any(a.name == "*" for a in n.names):
+                return False
+        if isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom)) and scope not in functions:
+            return False
+        if isinstance(n, ast.YieldFrom) and scope == "async":
+            return False
+        if isinstance(n, ast.Await) and scope not in async_expressions:
+            return False
+        if isinstance(n, (ast.AsyncFor, ast.AsyncWith)) and scope != "async":
+            return False
+        if isinstance(n, (ast.Break, ast.Continue)) and not loop:
+            return False
+        if isinstance(n, ast.Nonlocal) and not outer:
+            return False
+        if isinstance(n, ast.Call):
+            keywords = [k.arg for k in n.keywords if k.arg is not None]
+            if len(keywords) != len(set(keywords)):
+                return False
+        if not n._fields:
+            continue
+
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            args = n.args
+            names = [a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs,
+                                     args.vararg, args.kwarg) if a is not None]
+            if "__debug__" in names or len(names) != len(set(names)):
+                return False
+            body = {n.body} if isinstance(n, ast.Lambda) else set(n.body)
+            inner = "async" if isinstance(n, ast.AsyncFunctionDef) else "function"
+        elif isinstance(n, ast.ClassDef):
+            body = set(n.body)
+            inner = "class"
+        else:
+            body = None
+        if body is not None:
+            enclosing = outer + int(scope in functions)
+            for child in ast.iter_child_nodes(n):
+                todo.append((child, inner, False, enclosing) if child in body
+                            else (child, scope, loop, outer))
+        elif isinstance(n, _COMPREHENSION):
+            # The outer iterable is evaluated in the surrounding scope.
+            # An async generator expression can be created even in sync code;
+            # do not mistake its deferred inner await for a module-level one.
+            clauses = n.generators
+            todo.append((clauses[0].iter, scope, loop, outer))
+            inner = ("generator" if isinstance(n, ast.GeneratorExp)
+                     else "async-comp" if scope in async_expressions else "comp")
+            parts = [n.key, n.value] if isinstance(n, ast.DictComp) else [n.elt]
+            for i, g in enumerate(clauses):
+                if i:
+                    parts.append(g.iter)
+                parts.append(g.target)
+                parts.extend(g.ifs)
+            todo.extend((child, inner, False, outer) for child in parts)
+        elif isinstance(n, (ast.For, ast.AsyncFor, ast.While)):
+            body = set(n.body)
+            for child in ast.iter_child_nodes(n):
+                todo.append((child, scope, loop or child in body, outer))
+        else:
+            todo.extend((child, scope, loop, outer) for child in ast.iter_child_nodes(n))
+    return True
 
 
 def _chain(n, hidden):
@@ -262,7 +367,7 @@ def localize(snapshot,contract,witness,*,visible_paths=None):
             if prefix.startswith("src/"):
                 for module,p in modules.items():
                     paths[root if module=="__init__" else root+"."+module] = p
-    indices = {}; used = 0
+    indices = {}; initializer_checks = {}; used = 0
     def index(p):
         nonlocal used
         if p not in allowed:
@@ -273,8 +378,39 @@ def localize(snapshot,contract,witness,*,visible_paths=None):
                 return {}
             used += len(raw)
             mod = _parse(raw)
-            indices[p] = _index(p,mod) if mod is not None else {}
-        return indices[p]
+            record = _index(p,mod) if mod is not None else None
+            indices[p] = (*record, mod if p.endswith("/__init__.py") else None) if record is not None else None
+        # Existing callers still see unresolved names as an empty binding map.
+        # The cache itself distinguishes an inspected empty initializer from an
+        # unavailable or incomplete inspection.
+        return indices[p][0] if indices[p] is not None else {}
+    def unshadowed_submodule(origin,name,q):
+        # Resolve the parent of this exact captured submodule, including src/
+        # aliases and sibling packages. No filesystem lookups or new authority.
+        folder = q.rsplit("/",2 if q.endswith("/__init__.py") else 1)[0]
+        initializer = folder + "/__init__.py"
+        if initializer not in snapshot.files:
+            return True  # Retain the existing uncaptured-package advisory.
+        if initializer not in allowed or paths.get(origin) != initializer:
+            return False
+        bindings = index(initializer)
+        record = indices.get(initializer)
+        if (record is None or record[1] or "__getattr__" in bindings
+                or "__path__" in bindings):
+            return False
+        if name in bindings:
+            # An explicit, unambiguous import of this very module under this name
+            # is not a conflicting attribute. A from-import/re-export is not proof.
+            target = bindings[name]
+            if not (target and target[0] == "import" and target[2] == name
+                    and paths.get(target[1]) == q):
+                return False
+        if initializer not in initializer_checks:
+            # The shortest exact alias reflects src-layout package depth.
+            depth = min(module.count(".") + 1 for module, path in paths.items()
+                        if path == initializer)
+            initializer_checks[initializer] = _initializer_context_ok(record[2], depth)
+        return initializer_checks[initializer]
     def definition(p,n):
         b = index(p).get(n)
         return b[1] if b and b[0]=="def" else None
@@ -311,6 +447,7 @@ def localize(snapshot,contract,witness,*,visible_paths=None):
                 widen |= leader in index(p) or (not rest and leader not in vars(builtins))
                 continue
             q,n=None,None
+            from_parent = None
             if b[0]=="def" and not rest:
                 q,n=p,leader
             elif b[0]=="from":
@@ -318,16 +455,19 @@ def localize(snapshot,contract,witness,*,visible_paths=None):
                     q,n=paths.get(b[1]),b[2]
                 elif len(rest)==1:
                     q,n=paths.get(b[1]+"."+b[2]),rest[0]
+                    from_parent = (b[1],b[2])
             elif b[0]=="import" and rest:
                 module=b[1] if b[2] and len(rest)==1 else ".".join(names[:-1])
                 if module==b[1]:
                     q,n=paths.get(module),rest[-1]
             if q not in allowed or not _name(n):
                 widen=True; continue
+            if (q,n) not in seen and len(seen) >= 3:
+                widen=True; continue
+            if from_parent is not None and not unshadowed_submodule(*from_parent,q):
+                widen=True; continue
             if (q,n) in seen:
                 continue
-            if len(seen) >= 3:
-                widen=True; continue
             helper=definition(q,n)
             if helper is None:
                 widen=True; continue
