@@ -74,6 +74,7 @@ ROSTER = (
     'test_advisory_windows.Advice.test_text_lookup_skips_definitely_oversized_seed_rows',
     'test_advisory_windows.Advice.test_text_lookup_keeps_ordinary_seed_order_and_byte_limits',
     'test_advisory_windows.Advice.test_advisory_keeps_large_rows_independent_of_text_allowance',
+    'test_advisory_windows.Advice.test_advisory_skips_definitely_oversized_physical_seed_rows',
     'test_verify.PerformanceHelperTests.test_even_median_finite_when_intermediate_sum_overflows',
     'test_verify.PerformanceHelperTests.test_median_preserves_ordinary_subnormal_and_odd_reports',
     'test_verify.PerformanceHelperTests.test_median_preserves_unknown_validation_reasons',
@@ -185,7 +186,7 @@ def test_ids(group):
 def run_roster():
     loader = unittest.TestLoader()
     suite = loader.loadTestsFromNames(ROSTER)
-    if loader.errors or len(ROSTER) != 95 or len(set(ROSTER)) != 95:
+    if loader.errors or len(ROSTER) != 96 or len(set(ROSTER)) != 96:
         raise SystemExit("Invalid reviewed portable roster")
     if tuple(test_ids(suite)) != ROSTER:
         raise SystemExit("Portable test discovery did not match the exact reviewed roster")
