@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from harness import cli, workspace as w
+from harness import cli, line_edits as le, workspace as w
 
 
 def sha(data):
@@ -188,6 +188,142 @@ class NativeSparseRangeTests(unittest.TestCase):
         # Retaining the old row does not authorize the other side of its boundary.
         self.deny(*self.propose(f,[dict(edits[0],new_lines=edits[0]['new_lines'][::-1]),edits[1]]))
         self.unchanged()
+
+    def row_bounds(self, path, first, last):
+        rows=self.physical[path]
+        start=sum(len(body)+len(end) for body,end in rows[:first-1])
+        return start,start+sum(len(body)+len(end) for body,end in rows[first-1:last])
+
+    def grant_rows(self, grants):
+        # Both editable files must have an explicit owner grant. Coordinates
+        # are independently derived from the original physical fixture rows.
+        doc=json.loads(self.contract.read_bytes())
+        rows=[]
+        for p,start,stop,operation in grants:
+            rows.append(dict(path=p,start=start,stop=stop,source_sha256=sha(self.contents[p]),
+                             mode=self.modes[p],operation=operation,source_id='owner'))
+        doc['scope']['edit_regions']=rows
+        self.contract.write_text(json.dumps(doc))
+        return cli.load_contract(self.contract)
+
+    def test_disjoint_only_and_mixed_owner_windows_are_read_context(self):
+        a,b=self.row_bounds('alpha.py',101,101)
+        c,d=self.row_bounds('beta.py',301,301)
+        contract=self.grant_rows([('alpha.py',a,b,'replace'),('beta.py',c,d,'replace')])
+        far=[('alpha.py',20,20),('guard.py',2,2)]
+        rc,r=self.frame(far)
+        self.deny(rc,r);self.assertIn('no writable range views issued',r['reason'])
+        self.assertNotIn('messages',r);self.assertNotIn('view_ids',r)
+        windows=[far[0],('alpha.py',100,102),('beta.py',301,301),far[1]]
+        rc,f=self.frame(windows);self.assertEqual(rc,0,f)
+        self.assertEqual([x['writable'] for x in f['windows']],[False,True,True,False])
+        self.assertEqual(f['view_ids'],[f['windows'][i]['view_id'] for i in (1,2)])
+        for i in (0,3):
+            item=f['windows'][i];path,first,last=windows[i]
+            begin,end=self.row_bounds(path,first,last)
+            self.assertIsNone(item['view_id'])
+            self.assertEqual((item['start'],item['stop'],item['sha256']),
+                             (begin,end,sha(self.contents[path][begin:end])))
+            text=f['messages'][1]['content']
+            header='[WINDOW '+json.dumps(item,ensure_ascii=True,separators=(',',':'),sort_keys=True)+']\n'
+            self.assertIn(header+'[read-only context; no edit view ID]\n1|'+self.physical[path][first-1][0].decode(),text)
+        # Even a correctly shaped ID for the now-disjoint source is not issued.
+        start,stop=self.row_bounds('alpha.py',20,20)
+        disjoint_id=le.issue(self.base,contract,self.base.digest,'alpha.py',start,stop).id
+        self.assertNotIn(disjoint_id,f['view_ids'])
+        self.deny(*self.propose(f,[dict(view=disjoint_id,first=1,last=1,new_lines=['# forbidden'])],windows=windows))
+        # A mixed window still displays protected neighbors. Final interval
+        # enforcement must reject modifying those bytes through a valid ID.
+        ID=f['view_ids'][0]
+        rc,r=self.propose(f,[dict(view=ID,first=1,last=1,new_lines=['# forbidden'])],windows=windows)
+        self.deny(rc,r);self.assertIn('owner_region_protected_bytes_changed',r['reason'])
+        rc,r=self.propose(f,[dict(view=ID,first=2,last=2,new_lines=['setting = "new"'])],windows=windows)
+        self.assertEqual(rc,0,r)
+        changed=w.apply_patch(self.base,r['diagnostic_patch'])
+        self.assertEqual(changed.files['alpha.py'].data,
+                         self.contents['alpha.py'][:a]+b'setting = "new"'+self.physical['alpha.py'][100][1]+self.contents['alpha.py'][b:])
+        self.assertEqual(changed.files['beta.py'],self.base.files['beta.py'])
+        self.assertEqual(changed.files['guard.py'],self.base.files['guard.py'])
+        self.assertEqual(w.apply_patch(changed,w.patch(changed,self.base)),self.base)
+        # Owner path-only contracts retain their previous writable surface.
+        doc=json.loads(self.contract.read_bytes());del doc['scope']['edit_regions'];self.contract.write_text(json.dumps(doc))
+        rc,legacy=self.frame(windows);self.assertEqual(rc,0,legacy)
+        self.assertEqual([x['writable'] for x in legacy['windows']],[True,True,True,False])
+        self.unchanged()
+
+    def test_owner_windows_touch_nonempty_and_insertion_boundaries(self):
+        a,b=self.row_bounds('alpha.py',101,101)
+        c,d=self.row_bounds('beta.py',301,301)
+        self.grant_rows([('alpha.py',a,b,'replace'),('beta.py',c,d,'replace')])
+        windows=[('alpha.py',n,n) for n in range(99,104)]
+        rc,f=self.frame(windows);self.assertEqual(rc,0,f)
+        self.assertEqual([x['writable'] for x in f['windows']],[False,True,True,True,False])
+        self.assertEqual((f['windows'][1]['stop'],f['windows'][3]['start']),(a,b))
+        for idx in (1,3):
+            rc,r=self.propose(f,[dict(view=f['windows'][idx]['view_id'],first=1,last=1,
+                                      new_lines=['# protected neighbor'])],windows=windows)
+            self.deny(rc,r);self.assertIn('owner_region_protected_bytes_changed',r['reason'])
+        for boundary,left,right in ((c,300,301),(d,301,302)):
+            with self.subTest(insertion_point=boundary):
+                self.grant_rows([('alpha.py',a,b,'replace'),('beta.py',boundary,boundary,'insert')])
+                windows=[('beta.py',n,n) for n in (left-1,left,right,right+1)]
+                rc,f=self.frame(windows);self.assertEqual(rc,0,f)
+                self.assertEqual([x['writable'] for x in f['windows']],[False,True,True,False])
+                self.assertEqual((f['windows'][1]['stop'],f['windows'][2]['start']),(boundary,boundary))
+                # Both touching sides can legally insert at the same point
+                # while retaining the original selected LF-terminated row.
+                for i,n in ((1,left),(2,right)):
+                    original=self.physical['beta.py'][n-1][0].decode()
+                    replacement=[original,'# note'] if i==1 else ['# note',original]
+                    rc,r=self.propose(f,[dict(view=f['windows'][i]['view_id'],first=1,last=1,
+                                              new_lines=replacement)],windows=windows)
+                    self.assertEqual(rc,0,r)
+                    changed=w.apply_patch(self.base,r['diagnostic_patch'])
+                    self.assertEqual(changed.files['beta.py'].data,
+                                     self.contents['beta.py'][:boundary]+b'# note\n'+self.contents['beta.py'][boundary:])
+                    self.assertEqual(w.apply_patch(changed,w.patch(changed,self.base)),self.base)
+                self.unchanged()
+
+    def test_retained_owner_windows_use_current_not_original_stop(self):
+        a,b=self.row_bounds('alpha.py',101,101)
+        for first,last,replacement,windows,writable,selected in (
+                (301,301,['# inserted one','# inserted two','# inserted three'],
+                 [300,301,303,304,305],[True,True,True,True,False],303),
+                (300,302,['# short replacement'],
+                 [299,300,301,302,303],[True,True,True,False,False],300)):
+            with self.subTest(first=first,last=last):
+                c,d=self.row_bounds('beta.py',first,last)
+                self.grant_rows([('alpha.py',a,b,'replace'),('beta.py',c,d,'replace')])
+                initial=[('beta.py',first,last)]
+                rc,f=self.frame(initial);self.assertEqual(rc,0,f)
+                rc,r=self.propose(f,[dict(view=f['view_ids'][0],first=1,last=last-first+1,new_lines=replacement)],windows=initial)
+                self.assertEqual(rc,0,r)
+                current=w.apply_patch(self.base,r['diagnostic_patch'])
+                expected=b''.join(row.encode()+b'\n' for row in replacement)
+                self.assertEqual(current.files['beta.py'].data,self.contents['beta.py'][:c]+expected+self.contents['beta.py'][d:])
+                retained=self.root/'retained-owner.diff';retained.write_bytes(r['diagnostic_patch'].encode())
+                extra=['--from-patch',str(retained),'--candidate-digest',current.digest]
+                refreshed=[('beta.py',n,n) for n in windows]
+                rc,g=self.frame(refreshed,*extra);self.assertEqual(rc,0,g)
+                self.assertEqual([x['writable'] for x in g['windows']],writable)
+                self.assertEqual(g['candidate'],current.digest)
+                self.assertNotEqual(g['frame_digest'],f['frame_digest'])
+                self.assertFalse(set(f['view_ids'])&set(g['view_ids']))
+                row=g['windows'][windows.index(selected)]
+                self.assertTrue(row['writable'])
+                text='# refined retained source'
+                if first==last:
+                    # Positive overlap occurs *beyond* the original owner stop.
+                    self.assertGreater(row['start'],d)
+                rc,last_result=self.propose(g,[dict(view=row['view_id'],first=1,last=1,new_lines=[text])],
+                                             windows=refreshed,extra=extra)
+                self.assertEqual(rc,0,last_result)
+                final=w.apply_patch(self.base,last_result['diagnostic_patch'])
+                raw=current.files['beta.py'].data
+                self.assertEqual(final.files['beta.py'].data,raw[:row['start']]+text.encode()+b'\n'+raw[row['stop']:])
+                self.assertEqual(w.apply_patch(final,w.patch(final,current)),current)
+                self.assertEqual(w.apply_patch(final,w.patch(final,self.base)),self.base)
+                self.unchanged()
 
     def test_actual_two_file_frame_reconstructs_bytes_and_roundtrip(self):
         rc,f=self.frame()

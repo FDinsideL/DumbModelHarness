@@ -136,6 +136,26 @@ class WholeContractRegionTests(unittest.TestCase):
             le.apply(self.g,self.c,self.b.digest,{v.id:v},[dict(view=v.id,first=2,last=2,new_lines=["    return n + 3"])])
         valid=le.apply(self.g,self.c,self.b.digest,{v.id:v},[dict(view=v.id,first=2,last=2,new_lines=["    return n + 3"])],original=self.b)
         self.assertEqual(valid.files[F].data,RAW.replace(b"n + 1",b"n + 3"))
+    def test_sparse_disjoint_regions_readonly_in_memory(self):
+        windows=[(F,1,1),(F,2,2),(F,5,5)]
+        f=range_packet.render(self.b,self.b,self.c,windows)
+        self.assertEqual([item["writable"] for item in f["windows"]],[False,True,False])
+        self.assertIsNone(f["windows"][0]["view_id"]);self.assertIsNone(f["windows"][2]["view_id"])
+        self.assertEqual(f["view_ids"],[f["windows"][1]["view_id"]])
+        self.assertIn("[read-only context; no edit view ID]",f["messages"][1]["content"])
+        with self.assertRaisesRegex(ValueError,"no writable range views issued"):
+            range_packet.render(self.b,self.b,self.c,[windows[0],windows[2]])
+        with self.assertRaisesRegex(ValueError,"no writable range views issued"):
+            range_packet.submit(self.b,self.b,self.c,[windows[0],windows[2]],f["frame_digest"],
+                                json.dumps({"action":"propose","edits":[]}))
+        selected=f["view_ids"][0]
+        r=range_packet.submit(self.b,self.b,self.c,windows,f["frame_digest"],
+                              json.dumps({"action":"propose","edits":[dict(view=selected,first=1,last=1,new_lines=["    return n + 2"])]}))
+        self.assertEqual(ws.apply_patch(self.b,r["diagnostic_patch"]),self.g)
+        self.assertEqual(ws.apply_patch(self.g,ws.patch(self.g,self.b)),self.b)
+        legacy=range_packet.render(self.b,self.b,contract(),windows)
+        self.assertEqual([item["writable"] for item in legacy["windows"]],[True,True,True])
+
     def test_portable_and_structured_fail_closed(self):
         bundle={"schema":1,"contract":json.loads(self.c.canonical_json()),"files":{F:{"base64":base64.b64encode(RAW).decode(),"mode":0o644}}}
         with self.assertRaises(ws.ScopeDenied):

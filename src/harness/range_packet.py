@@ -93,6 +93,9 @@ def _render(base,current,contract,windows):
         total+=len(raw)
         _need(total<=MAX_SOURCE,'aggregate window bytes exceed limit')
         writable=p in current.editable
+        if owner_regions:
+            path_regions=[r for r in owner_regions if r['path']==p]
+            writable=writable and any(not (stop < r['current_start'] or start > r['current_stop']) for r in path_regions)
         v=le.issue(current,contract,base.digest,p,start,stop) if writable else None
         if v:
             _need(v.id not in views and v.data==raw,'ambiguous issued view')
