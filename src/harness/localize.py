@@ -318,6 +318,14 @@ def _chain(n, hidden):
     return [n.id,*reversed(names)] if isinstance(n,ast.Name) and n not in hidden and _name(n.id) else []
 
 
+def _physical_line_offsets(raw):
+    """Byte line boundaries: CRLF, CR, LF and an unterminated final line."""
+    offsets = [0]
+    for part in raw.splitlines(keepends=True):
+        offsets.append(offsets[-1] + len(part))
+    return offsets
+
+
 def localize(snapshot,contract,witness,*,visible_paths=None):
     """For trusted callers handling a real FAIL in the public-function profile only.
 
@@ -415,6 +423,48 @@ def localize(snapshot,contract,witness,*,visible_paths=None):
         b = index(p).get(n)
         return b[1] if b and b[0]=="def" else None
 
+    # Lazy, call-local proof cache: neither a different current snapshot nor a
+    # different contract can reuse this file's grant or byte coordinates.
+    proof_cache = None
+    def fully_writable(p, fn):
+        nonlocal proof_cache
+        if p not in snapshot.editable or p not in contract.edit_paths:
+            return False
+        regions = getattr(getattr(contract, "scope", None), "edit_regions", None)
+        if regions is None:
+            return True
+        if proof_cache is None:
+            proof_cache = {}
+        if p not in proof_cache:
+            proof_cache[p] = None
+            region = next((r for r in regions if r.path == p), None)
+            entry = snapshot.files.get(p)
+            if (region is None or entry is None or region.source_sha256 != entry.digest
+                    or region.mode != entry.mode):
+                return False
+            raw = entry.data
+            def boundary(i):
+                return (0 <= i <= len(raw)
+                        and (i == len(raw) or raw[i] & 0xc0 != 0x80)
+                        and not (0 < i < len(raw) and raw[i-1:i+1] == b"\r\n"))
+            if not boundary(region.start) or not boundary(region.stop):
+                return False
+            try:
+                offsets = _physical_line_offsets(raw)
+            except (TypeError, ValueError):
+                return False
+            proof_cache[p] = (region.start, region.stop, offsets)
+        proof = proof_cache[p]
+        if proof is None:
+            return False
+        a, z, offsets = proof
+        try:
+            if fn.lineno < 1 or fn.end_lineno < fn.lineno or fn.end_lineno >= len(offsets):
+                return False
+            return a <= offsets[fn.lineno-1] and offsets[fn.end_lineno] <= z
+        except (TypeError, ValueError):
+            return False
+
     start = definition(path,target)
     if start is None:
         return None
@@ -422,7 +472,7 @@ def localize(snapshot,contract,witness,*,visible_paths=None):
     while todo:
         p,fn,basis=todo.pop(0)
         locations.append({"path":p,"symbol":fn.name,"start":fn.lineno,"end":fn.end_lineno,"basis":basis,
-                          "writable":p in snapshot.editable and p in contract.edit_paths})
+                          "writable":fully_writable(p,fn)})
         hidden=set()
         nodes=list(_walk(fn.body,hidden))
         shadow={n.arg for n in ast.iter_child_nodes(fn.args) if isinstance(n,ast.arg)}
