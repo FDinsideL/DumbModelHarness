@@ -8,6 +8,7 @@ observed behavior, and cannot authorize desired behavior changes.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+from decimal import Decimal, InvalidOperation, localcontext
 import hashlib
 import json
 import os
@@ -76,7 +77,17 @@ MAX_CONTRACT_BYTES = 256 * 1024
 MAX_JSON_DEPTH = 64
 
 
-def _read_json(raw):
+def _decimal_number(value):
+    try:
+        number = Decimal(value)
+    except InvalidOperation as exc:
+        raise ContractError("JSON number outside finite Decimal domain") from exc
+    if not number.is_finite():
+        raise ContractError("JSON number outside finite Decimal domain")
+    return number
+
+
+def _read_json(raw, *, decimal_numbers=False):
     # Bound container nesting before calling the recursive JSON decoder. String
     # contents (including escaped quotes and brackets) do not consume depth.
     depth = 0
@@ -100,6 +111,13 @@ def _read_json(raw):
             if depth < 0:
                 raise ContractError("invalid JSON: unexpected closing delimiter")
     try:
+        if decimal_numbers:
+            # Decimal construction is exact, but an out-of-domain input can
+            # signal InvalidOperation or produce NaN with a disabled caller
+            # trap. Keep all such signals local to expectation admission.
+            with localcontext():
+                return json.loads(raw, object_pairs_hook=_no_duplicates, parse_constant=_finite,
+                                  parse_int=_decimal_number, parse_float=_decimal_number)
         return json.loads(raw, object_pairs_hook=_no_duplicates, parse_constant=_finite)
     except ContractError:
         raise
@@ -256,7 +274,7 @@ class Case:
         if self.kind == "change" and (self.stdout, self.stderr, self.exit_code) == (None, None, None):
             raise ContractError("change cases need at least one expected output facet")
         if self.compare == "ordered_json" and self.stdout is not None:
-            _read_json(self.stdout)  # Keep the raw stream so object key order survives serialisation.
+            _read_json(self.stdout, decimal_numbers=True)  # Keep the raw stream so object key order survives serialisation.
 
 
 @dataclass(frozen=True, slots=True)
