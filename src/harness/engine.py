@@ -528,8 +528,55 @@ class _DeadlineRunner:
         return result
 
 
-def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=False, syntax_inspector=None, function_leads=False,line_ranges=False,unified_diffs=False,retain_no_effect=False):
+def _reissue_paid_windows(previous, current, contract, previous_contract, old_spans, shown, paid,
+                          new_spans, old_regions, new_regions):
+    """Select only exact previously served and charged nondefault current windows."""
+    if (contract.digest != previous_contract or set(previous.files) != set(contract.read_paths)
+            or previous.files.keys() != current.files.keys()
+            or previous.editable != current.editable or current.editable != frozenset(contract.edit_paths)):
+        return set()
+    old_default = next(iter(old_spans), None)
+    new_default = next(iter(new_spans), None)
+    if new_default is None:
+        return set()
+    def geometry(spans):
+        result = {}
+        for key, span in spans.items():
+            at = (span.path, span.start, span.stop)
+            result[at] = None if at in result else key
+        return result
+    before, after = geometry(old_spans), geometry(new_spans)
+    old_grants = {r["path"]: r for r in old_regions}
+    new_grants = {r["path"]: r for r in new_regions}
+    scoped = contract.scope.edit_regions is not None
+    result = set()
+    for key in (paid & shown) - {old_default}:
+        span = old_spans.get(key)
+        if span is None:
+            continue
+        at = (span.path, span.start, span.stop)
+        fresh = after.get(at)
+        if before.get(at) != key or fresh is None or fresh == new_default or new_spans[fresh] != span:
+            continue
+        p = span.path
+        if (p not in contract.read_paths or p not in previous.files or p not in current.files
+                or span.write != (p in current.editable and p in contract.edit_paths)):
+            continue
+        old, new = previous.files[p], current.files[p]
+        if (old.mode != new.mode or not 0 <= span.start < span.stop <= min(len(old.data),len(new.data))
+                or old.data[span.start:span.stop] != span.old or new.data[span.start:span.stop] != span.old
+                or span.eof != (span.stop == len(old.data)) or span.eof != (span.stop == len(new.data))):
+            continue
+        if (old_grants.get(p) != new_grants.get(p)
+                or (scoped and span.write and p not in new_grants)):
+            continue
+        result.add(fresh)
+    return result
+
+
+def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=False, syntax_inspector=None, function_leads=False,line_ranges=False,unified_diffs=False,retain_no_effect=False,retain_read_windows=False):
     if type(retain_no_effect) is not bool:raise ValueError("invalid retain_no_effect flag")
+    if type(retain_read_windows) is not bool:raise ValueError("invalid retain_read_windows flag")
     if type(unified_diffs) is not bool:raise ValueError("invalid unified diffs flag")
     if type(line_ranges) is not bool or (line_ranges and not anchored):raise ValueError("line ranges require anchored mode")
     if min(limits.calls,limits.candidates,limits.tokens,limits.output,limits.seconds) <= 0 or limits.reads < 0 or type(limits.find_bytes) is not int or limits.find_bytes < 0:
@@ -547,6 +594,9 @@ def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=
     tested = {base.digest}
     version = 0
     shown, witnesses, journal = set(), {}, []
+    # Opt-in state: only windows charged and displayed in the last real frame.
+    paid, carry = set(), set()
+    deferred_read = next_catalog = None
     calls = reserved = reads = invalid = syntax_retries = 0
     previous_passes = set()
     widened = False
@@ -562,30 +612,67 @@ def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=
         return _answer(status, reason, base, contract, env, calls=calls,
                        reserved_tokens=reserved, attempts=journal, **extra)
     while calls < limits.calls and len(tested)-1 < limits.candidates and time.monotonic() < work_deadline:
-        spans = _spans(current, contract.edit_paths, version, first)
+        spans = next_catalog if next_catalog is not None else _spans(current, contract.edit_paths, version, first)
+        next_catalog = None
         if not spans:
             return finish("no_verified_patch","no_visible_text_spans")
         if not shown:
             shown.add(next(iter(spans)))
         try:
-            signal=evidence
-            if function_leads and evidence:
-                from .guidance import guided
-                signal,shown,opened,_=guided(current,contract,evidence,spans,shown,spare_reads=max(0,limits.reads-reads))
-                reads+=opened
-            # Do not include recovery wording or countdown in this evidence/surface identity.
-            allow_find = reads < limits.reads and limits.find_bytes-find_charge >= 128
-            if pending_find is not None:
-                if pending_find[0] != current.digest:
-                    raise ValueError("stale search result")
-                signal = {"check":signal,"source_lookup":pending_find[1]}
-            allow_span_read = reads < limits.reads and bool(set(spans) - shown)
-            can_read = allow_span_read or allow_find
-            surface_key = af.empty_key(current.digest, shown, ver._hash(signal),
-                                       (anchored, can_read, limits.reads-reads, limits.find_bytes-find_charge))
-            if feedback is not None:signal={"check":signal,"action_feedback":feedback}
-            issued=range_views(current,contract,base.digest,spans,shown) if line_ranges else {}
-            frame = make_frame(contract, spans, shown, signal, anchored=anchored, allow_find=allow_find, issued=issued,unified_tree=current if unified_diffs else None,owner_regions=ws.enforce_regions(base,current,contract),allow_span_read=allow_span_read)
+            def prepare_view(visible, spent):
+                # Pure frame construction: guidance/read charges commit only
+                # to the exact rendered view sent to the adapter.
+                signal=evidence
+                opened_keys=set()
+                if function_leads and evidence:
+                    from .guidance import guided
+                    initial=set(visible) if retain_read_windows else None
+                    signal,visible,opened,_=guided(current,contract,evidence,spans,visible,spare_reads=max(0,limits.reads-spent))
+                    spent+=opened
+                    if retain_read_windows:
+                        opened_keys=visible-initial
+                        if len(opened_keys)!=opened or not initial<=visible<=set(spans):
+                            raise ValueError("source read accounting mismatch")
+                # Do not include recovery wording or countdown in this evidence/surface identity.
+                lookup = spent < limits.reads and limits.find_bytes-find_charge >= 128
+                if pending_find is not None:
+                    if pending_find[0] != current.digest:
+                        raise ValueError("stale search result")
+                    signal = {"check":signal,"source_lookup":pending_find[1]}
+                span_read = spent < limits.reads and bool(set(spans) - visible)
+                readable = span_read or lookup
+                key = af.empty_key(current.digest, visible, ver._hash(signal),
+                                   (anchored, readable, limits.reads-spent, limits.find_bytes-find_charge))
+                if feedback is not None:signal={"check":signal,"action_feedback":feedback}
+                views=range_views(current,contract,base.digest,spans,visible) if line_ranges else {}
+                grants=ws.enforce_regions(base,current,contract)
+                rendered=make_frame(contract, spans, visible, signal, anchored=anchored, allow_find=lookup, issued=views,unified_tree=current if unified_diffs else None,owner_regions=grants,allow_span_read=span_read)
+                return rendered,visible,spent,lookup,readable,key,views,grants,opened_keys
+            reused=carry
+            if carry:
+                try:
+                    prepared=prepare_view(shown|carry,reads)
+                except wire.ModelError as exc:
+                    if type(exc) is not wire.ModelError or exc.args!=("input byte limit exceeded; narrow the view, not the contract",):
+                        raise
+                    # Only deterministic local byte-cap failure, before any
+                    # tokenizer/provider request: reconstruct the legacy view.
+                    reused=set()
+                    fallback=set(shown)
+                    spent=reads
+                    if deferred_read is not None:
+                        fallback.add(deferred_read)
+                        spent+=1
+                        paid.add(deferred_read)
+                    prepared=prepare_view(fallback,spent)
+            else:
+                prepared=prepare_view(shown,reads)
+            frame,shown,reads,allow_find,can_read,surface_key,issued,owner_regions,opened_keys=prepared
+            if retain_read_windows:
+                paid.update(reused|opened_keys)
+                frame_contract=contract.digest
+            carry=set()
+            deferred_read=None
             unified_snapshot = current.digest if frame.unified_paths else None
             pending_find = None  # one next-frame emission, never replay stale source
             input_tokens = adapter.count_input(frame, deadline=work_deadline, max_output=limits.output)
@@ -629,7 +716,7 @@ def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=
                     prior_empty = surface_key
                     invalid += 1
                     feedback = {"invalid_action":af.EMPTY,"applied":False,
-                                "hint":af.empty_hint(anchored=anchored,can_read=allow_span_read,can_find=allow_find)}
+                                "hint":af.empty_hint(anchored=anchored,can_read=frame.allow_span_read,can_find=allow_find)}
                     continue
             if action_error is not None and isinstance(exc,action_error) and invalid == 0:
                 invalid += 1
@@ -671,6 +758,8 @@ def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=
                 if key in shown or key not in spans or reads >= limits.reads:
                     raise ValueError("read_unavailable_or_duplicate")
                 shown.add(key); reads += 1
+                if retain_read_windows:
+                    paid.add(key)
                 continue
             if kind == "unified_diff":
                 if not unified_diffs or not frame.unified_paths or out.finish_reason!="stop" or type(a.get("wire")) is not bytes:
@@ -686,7 +775,7 @@ def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=
                 candidate = apply_wire(current,contract,base.digest,spans,shown,a["edits"],anchored=anchored,issued=issued,original=base)
             else:
                 raise ValueError("unsupported_action")
-            ws.enforce_regions(base,candidate,contract)
+            candidate_regions=ws.enforce_regions(base,candidate,contract)
         except (ValueError, KeyError, TypeError) as exc:
             invalid += 1
             if invalid > 1:
@@ -757,14 +846,27 @@ def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=
         witnesses[fingerprint] = witnesses.get(fingerprint,0)+1
         if witnesses[fingerprint] >= 2 and widened:
             return finish("no_verified_patch","stalled_same_witness",verification=info)
+        if retain_read_windows:
+            if paid & shown and calls < limits.calls and len(tested)-1 < limits.candidates and time.monotonic() < work_deadline:
+                next_catalog=_spans(candidate,contract.edit_paths,version+1,first)
+                carry=_reissue_paid_windows(current,candidate,contract,frame_contract,spans,shown,paid,
+                                            next_catalog,owner_regions,candidate_regions)
+            paid=set()
         current, version, shown = candidate, version+1, set()
         if retain_no_effect:
             retained_review, no_effect_at = verdict, None
         if witnesses[fingerprint] >= 2:
             widened = True
-            next_spans = list(_spans(current,contract.edit_paths,version,first))[:2]
+            next_spans = list(next_catalog if next_catalog is not None else _spans(current,contract.edit_paths,version,first))[:2]
             shown.update(next_spans[:1])
             if len(next_spans) == 2 and reads < limits.reads:
-                shown.add(next_spans[1])
-                reads += 1
+                if retain_read_windows and next_spans[1] in carry:
+                    # Already paid: charge this ordinary widening read only
+                    # if the exact legacy view is selected after byte-cap refusal.
+                    deferred_read=next_spans[1]
+                else:
+                    shown.add(next_spans[1])
+                    reads += 1
+                    if retain_read_windows:
+                        paid.add(next_spans[1])
     return finish("no_verified_patch","time_budget" if time.monotonic() >= work_deadline else "budget_exhausted",last_witness=evidence)

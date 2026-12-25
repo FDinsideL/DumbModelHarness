@@ -88,6 +88,11 @@ ROSTER = (
     'test_context_feedback.NoObservedEffectTests.test_opt_in_no_effect_bounded_stop_and_legacy_views_unchanged',
     'test_context_feedback.NoObservedEffectTests.test_phase_specific_preservation_requires_exact_full_or_selected_candidate_facets',
     'test_context_feedback.NoObservedEffectTests.test_legacy_necessary_intermediate_edit_remains_available',
+    'test_context_feedback.RetainedReadWindowTests.test_opt_in_paid_window_completes_and_default_unchanged',
+    'test_context_feedback.RetainedReadWindowTests.test_paid_window_exact_identity_only',
+    'test_context_feedback.RetainedReadWindowTests.test_paid_window_real_guidance_and_widen_charge_once',
+    'test_context_feedback.RetainedReadWindowTests.test_paid_window_cap_failure_uses_exact_legacy_view_before_call',
+    'test_context_feedback.RetainedReadWindowTests.test_paid_window_refused_same_revision_and_explicit_cli_opt_in',
     'test_contract.ContractTests.test_platform_without_descriptor_keeps_in_memory_api',
     'test_contract.ContractTests.test_reject_scope_and_unbound_argv',
     'test_contract.ContractTests.test_ordered_json_accepts_finite_decimal_literals_and_raw_roundtrip',
@@ -180,7 +185,7 @@ def test_ids(group):
 def run_roster():
     loader = unittest.TestLoader()
     suite = loader.loadTestsFromNames(ROSTER)
-    if loader.errors or len(ROSTER) != 90 or len(set(ROSTER)) != 90:
+    if loader.errors or len(ROSTER) != 95 or len(set(ROSTER)) != 95:
         raise SystemExit("Invalid reviewed portable roster")
     if tuple(test_ids(suite)) != ROSTER:
         raise SystemExit("Portable test discovery did not match the exact reviewed roster")
