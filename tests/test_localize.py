@@ -654,3 +654,341 @@ class LocalizeTests(TestCase):
                         self.assertEqual(keys(h), [(MAIN, "clean")])
                         self.assertTrue(h["widen"])
                         self.assertEqual(h["preserve_case_ids"], [])
+
+    def test_captured_package_initializer_conflicts_block_only_ambiguous_dotted_from_leads(self):
+        from harness import engine, guidance
+
+        for folder, origin in (("pkg", "pkg"), ("src/pkg", "pkg"), ("pkg/sub", "pkg.sub")):
+            api, helper, init = (folder + "/" + filename for filename in ("api.py", "helper.py", "__init__.py"))
+            for import_ in ("from " + origin + " import helper as h", "from . import helper as h"):
+                cases = (
+                    ("helper = None\n", False),
+                    ("def helper(x): return x\n", False),
+                    ("from elsewhere import value as helper\n", False),
+                    ("if condition:\n    helper = None\n", False),
+                    ("helper: int\n", False),
+                    ("helper = 1\nhelper = 2\n", False),
+                    ("[(helper := x) for x in ()]\n", False),
+                    ("from somewhere import *\n", False),
+                    ("if condition:\n    from somewhere import *\n", False),
+                    ("class Other:\n    global helper\n    helper = None\n", False),
+                    ("@decorator\ndef unrelated(): pass\n", False),
+                    ("def __getattr__(name): return None\n", False),
+                    ("__path__ = []\n", False),
+                    ("globals()['helper'] = None\n", False),
+                    ("def broken(:\n", False),
+                    (b"\xff", False),
+                    (b"#" + b"x" * 32768, False),
+                    ("", True),
+                    ("\ufeff# inert\n", True),
+                    ('"""package"""\npass\nVERSION = 1\n', True),
+                    ("[helper for helper in ()]\n", True),
+                    ("def unrelated(): return unknown()\n", True),
+                    ("import " + origin + ".helper as helper\n", True),
+                )
+                for initializer, resolves in cases:
+                    with self.subTest(folder=folder, import_=import_, initializer=repr(initializer)[:80]):
+                        snap, c = setup({api: import_ + "\ndef clean(x): return h.fold(x)\n",
+                                         helper: "def fold(x): return x\n", init: initializer},
+                                        entry=api, editable=(api,), preserves=[(helper, "fold")])
+                        before = snap.digest
+                        hint = loc.localize(snap, c, fail())
+                        want = [(api, "clean")] + ([(helper, "fold")] if resolves else [])
+                        self.assertEqual(keys(hint), want)
+                        self.assertEqual(hint["widen"], not resolves)
+                        self.assertEqual(hint["preserve_case_ids"], ["guard0"] if resolves else [])
+                        self.assertEqual([r["writable"] for r in hint["locations"]], [True, False] if resolves else [True])
+                        spans = engine._spans(snap, c.edit_paths, 0, api)
+                        _, served, spent, lead = guidance.guided(snap, c, fail(), spans, set(spans))
+                        self.assertEqual(keys(lead), want)
+                        self.assertEqual(lead.get("incomplete_static_resolution", False), not resolves)
+                        self.assertEqual(lead["preserve_case_ids"], ["guard0"] if resolves else [])
+                        self.assertEqual((served, spent, snap.digest), (set(spans), 0, before))
+
+    def test_initializer_check_preserves_direct_module_or_true_initializer_callable(self):
+        init = "pkg/__init__.py"
+        helper = "pkg/helper.py"
+        for prefix, call in (
+            ("import pkg.helper as h", "h.fold(x)"),
+            ("import pkg.helper", "pkg.helper.fold(x)"),
+            ("from pkg.helper import fold as f", "f(x)"),
+            ("from .helper import fold", "fold(x)"),
+        ):
+            for initializer in ("helper = None\n", b"\xff"):
+                with self.subTest(prefix=prefix, initializer=initializer):
+                    src = {MAIN: prefix + "\ndef clean(x): return " + call + "\n",
+                           helper: "def fold(x): return x\n", init: initializer}
+                    snap, c = setup(src, preserves=[(helper, "fold")])
+                    with patch.object(loc, "_parse", wraps=loc._parse) as scan:
+                        h = loc.localize(snap, c, fail())
+                    self.assertEqual(keys(h), [(MAIN, "clean"), (helper, "fold")])
+                    self.assertEqual(h["preserve_case_ids"], ["guard0"])
+                    self.assertFalse(h["widen"])
+                    self.assertEqual([r.args[0] for r in scan.call_args_list],
+                                     [snap.files[MAIN].data, snap.files[helper].data])
+
+        for prefix in ("from pkg import helper as h", "from . import helper as h"):
+            with self.subTest(direct_initializer_callable=prefix):
+                src = {MAIN: prefix + "\ndef clean(x): return h(x)\n",
+                       helper: "def fold(x): return x\n",
+                       init: "def helper(x): return x\n"}
+                snap, c = setup(src, preserves=[(helper, "fold"), (init, "helper")])
+                with patch.object(loc, "_parse", wraps=loc._parse) as scan:
+                    h = loc.localize(snap, c, fail())
+                self.assertEqual(keys(h), [(MAIN, "clean"), (init, "helper")])
+                self.assertEqual(h["preserve_case_ids"], ["guard1"])
+                self.assertFalse(h["widen"])
+                self.assertEqual([r.args[0] for r in scan.call_args_list],
+                                 [snap.files[MAIN].data, snap.files[init].data])
+
+        # A genuine direct call retains its lead even when another call to that
+        # same symbol has an ambiguous package attribute.
+        for expression in ("direct(x) + h.fold(x)", "h.fold(x) + direct(x)"):
+            src = {MAIN: "from pkg import helper as h\nfrom pkg.helper import fold as direct\n"
+                   "def clean(x): return " + expression + "\n",
+                   helper: "def fold(x): return x\n", init: "helper = None\n"}
+            snap, c = setup(src, preserves=[(helper, "fold")])
+            h = loc.localize(snap, c, fail())
+            self.assertEqual(keys(h), [(MAIN, "clean"), (helper, "fold")])
+            self.assertEqual(h["preserve_case_ids"], ["guard0"])
+            self.assertTrue(h["widen"])
+
+    def test_captured_hidden_ambiguous_or_absent_parent_initializers_do_not_expand_scope(self):
+        helper, init = "pkg/helper.py", "pkg/__init__.py"
+        src = {MAIN: "from pkg import helper as h\ndef clean(x): return h.fold(x)\n",
+               helper: "def fold(x): return x\n", init: "helper = 'unseen content'\n"}
+        snap, c = setup(src, preserves=[(helper, "fold")])
+        restricted = Contract.from_request(c.intent, read_paths=[MAIN, helper], edit_paths=[MAIN]).revise(cases=c.cases)
+        for scope, visible in ((c, [MAIN, helper]), (restricted, [MAIN, helper, init])):
+            with self.subTest(visible=visible, scope=scope.read_paths):
+                with patch.object(loc, "_parse", wraps=loc._parse) as scan:
+                    h = loc.localize(snap, scope, fail(), visible_paths=visible)
+                self.assertEqual([r.args[0] for r in scan.call_args_list], [snap.files[MAIN].data])
+                self.assertEqual(keys(h), [(MAIN, "clean")])
+                self.assertTrue(h["widen"])
+                self.assertEqual(h["preserve_case_ids"], [])
+                self.assertNotIn(init, json.dumps(h))
+                self.assertNotIn("unseen content", json.dumps(h))
+
+        # A not-captured initializer is different from a captured hidden one.
+        absent = ws.Snapshot({p: e for p, e in snap.files.items() if p != init}, snap.editable)
+        for scope in (c, restricted):
+            h = loc.localize(absent, scope, fail())
+            self.assertEqual(keys(h), [(MAIN, "clean"), (helper, "fold")])
+            self.assertFalse(h["widen"])
+        for extra in ("pkg.py", "pkg/helper/__init__.py"):
+            conflict, contract = setup({**src, init: "", extra: "def fold(x): return x\n"})
+            with patch.object(loc, "_parse", wraps=loc._parse) as scan:
+                h = loc.localize(conflict, contract, fail())
+            self.assertEqual(keys(h), [(MAIN, "clean")])
+            self.assertTrue(h["widen"])
+            self.assertEqual(scan.call_count, 1)
+
+        # When the selected sibling itself is a package, inspect its *parent*.
+        sub = "pkg/helper/__init__.py"
+        for initializer, resolves in (("helper = None\n", False), ("", True)):
+            snap, c = setup({MAIN: src[MAIN], sub: src[helper], init: initializer})
+            h = loc.localize(snap, c, fail())
+            self.assertEqual(keys(h), [(MAIN, "clean")] + ([(sub, "fold")] if resolves else []))
+            self.assertEqual(h["widen"], not resolves)
+
+    def test_initializer_resolution_uses_one_shared_parse_cache_and_path_byte_caps(self):
+        init, helper, other = "pkg/__init__.py", "pkg/helper.py", "pkg/other.py"
+
+        # An initializer already parsed for a direct callable is reused for the
+        # dotted lead. Repeated calls must not add another parse or lead.
+        src = {MAIN: "from pkg import factory, helper as h\n"
+                     "def clean(x): return factory(x) + h.fold(x) + h.fold(x)\n",
+               init: "def factory(x): return x\n",
+               helper: "def fold(x): return x\n"}
+        snap, c = setup(src, preserves=[(init, "factory"), (helper, "fold")])
+        with patch.object(loc, "_parse", wraps=loc._parse) as scan:
+            h = loc.localize(snap, c, fail())
+        self.assertEqual(keys(h), [(MAIN, "clean"), (init, "factory"), (helper, "fold")])
+        self.assertEqual(h["preserve_case_ids"], ["guard0", "guard1"])
+        self.assertFalse(h["widen"])
+        self.assertEqual([r.args[0] for r in scan.call_args_list], [snap.files[p].data for p in (MAIN, init, helper)])
+
+        # Inspection consumes the existing third path allowance, rather than
+        # granting a fourth parse or guessing the uninspected sibling.
+        src = {MAIN: "from pkg.other import step\nfrom pkg import helper as h\n"
+                     "def clean(x): return step(x) + h.fold(x) + h.fold(x)\n",
+               other: "def step(x): return x\n", init: "", helper: "def fold(x): return x\n"}
+        snap, c = setup(src, preserves=[(other, "step"), (helper, "fold")])
+        with patch.object(loc, "_parse", wraps=loc._parse) as scan:
+            h = loc.localize(snap, c, fail())
+        self.assertEqual(keys(h), [(MAIN, "clean"), (other, "step")])
+        self.assertEqual(h["preserve_case_ids"], ["guard0"])
+        self.assertTrue(h["widen"])
+        self.assertEqual([r.args[0] for r in scan.call_args_list], [snap.files[p].data for p in (MAIN, other, init)])
+
+        # A previously reached direct symbol does not make a later ambiguous
+        # alias certain when the initializer's inspection budget is exhausted.
+        src = {MAIN: "from pkg.helper import fold as direct\nfrom pkg.other import step\n"
+                     "from pkg import helper as h\ndef clean(x): return direct(x) + step(x) + h.fold(x)\n",
+               helper: "def fold(x): return x\n", other: "def step(x): return x\n",
+               init: "helper = None\n"}
+        snap, c = setup(src, preserves=[(helper, "fold"), (other, "step")])
+        with patch.object(loc, "_parse", wraps=loc._parse) as scan:
+            h = loc.localize(snap, c, fail())
+        self.assertEqual(keys(h), [(MAIN, "clean"), (helper, "fold"), (other, "step")])
+        self.assertEqual(h["preserve_case_ids"], ["guard0", "guard1"])
+        self.assertTrue(h["widen"])
+        self.assertEqual([r.args[0] for r in scan.call_args_list], [snap.files[p].data for p in (MAIN, helper, other)])
+
+        def padded(source, size):
+            return source + b"#" + b"x" * (size - len(source) - 1)
+        for over in (0, 1):
+            src = {MAIN: padded(b"from pkg import helper as h\ndef clean(x): return h.fold(x)\n", 22000),
+                   init: padded(b"pass\n", 22000),
+                   helper: padded(b"def fold(x): return x\n", loc._MAX_TOTAL - 44000 + over)}
+            snap, c = setup(src, preserves=[(helper, "fold")])
+            with patch.object(loc, "_parse", wraps=loc._parse) as scan:
+                h = loc.localize(snap, c, fail())
+            self.assertEqual(keys(h), [(MAIN, "clean")] + ([] if over else [(helper, "fold")]))
+            self.assertEqual(h["preserve_case_ids"], [] if over else ["guard0"])
+            self.assertEqual(h["widen"], bool(over))
+            expected = (MAIN, init) if over else (MAIN, init, helper)
+            self.assertEqual([r.args[0] for r in scan.call_args_list], [src[p] for p in expected])
+            self.assertLessEqual(sum(len(r.args[0]) for r in scan.call_args_list), loc._MAX_TOTAL)
+
+    def test_captured_context_invalid_initializer_withholds_dotted_lead(self):
+        from harness import engine, guidance
+
+        # ast.parse alone permits these context-invalid shapes. No subject
+        # compiler or behavior execution is needed to withhold the advisory.
+        bad = (
+            "return None\n",
+            "break\n",
+            "continue\n",
+            "nonlocal helper\n",
+            "pass\nfrom __future__ import annotations\n",
+            "from __future__ import no_such_feature\n",
+            "if flag:\n    from __future__ import annotations\n",
+            "def unrelated():\n    from __future__ import annotations\n",
+            "def unrelated(x, x): pass\n",
+            "def unrelated(x, /, x): pass\n",
+            "def unrelated(*x, x=1): pass\n",
+            "def unrelated(x, **x): pass\n",
+            "def unrelated(): nonlocal another\n",
+            "def unrelated(): break\n",
+            "yield 1\n",
+            "yield from ()\n",
+            "await another\n",
+            "value = (item for item in (await another))\n",
+            "def unrelated(): return [(yield item) for item in ()]\n",
+            "async for x in (): pass\n",
+            "async with other: pass\n",
+            "for item in ():\n    pass\nelse:\n    break\n",
+            "for item in ():\n    def unrelated(): continue\n",
+            "def unrelated(): return another(x=1, x=2)\n",
+            "from .. import unrelated\n",
+        )
+        for folder in ("pkg", "src/pkg"):
+            api, helper, init = [folder + "/" + n for n in ("api.py", "helper.py", "__init__.py")]
+            for initializer in bad:
+                with self.subTest(folder=folder, initializer=initializer):
+                    src = {api: "from pkg import helper as h\ndef clean(x): return h.fold(x)\n",
+                           helper: "def fold(x): return x\n", init: initializer}
+                    snap, c = setup(src, entry=api, editable=(api,), preserves=[(helper, "fold")])
+                    # Establish this is an accepted bounded AST, not an
+                    # ordinary tokenization/parse rejection.
+                    self.assertIsNotNone(loc._parse(snap.files[init].data))
+                    with patch.object(loc, "_parse", wraps=loc._parse) as scan:
+                        h = loc.localize(snap, c, fail())
+                    self.assertEqual(keys(h), [(api, "clean")])
+                    self.assertTrue(h["widen"])
+                    self.assertEqual(h["preserve_case_ids"], [])
+                    self.assertEqual([r.args[0] for r in scan.call_args_list],
+                                     [snap.files[p].data for p in (api, init)])
+                    spans = engine._spans(snap, c.edit_paths, 0, api)
+                    _, _, used, lead = guidance.guided(snap, c, fail(), spans, set(spans))
+                    self.assertEqual(keys(lead), [(api, "clean")])
+                    self.assertTrue(lead["incomplete_static_resolution"])
+                    self.assertEqual(lead["preserve_case_ids"], [])
+                    self.assertEqual(used, 0)
+
+    def test_initializer_context_check_keeps_valid_uncommon_nested_scopes(self):
+        helper, init = "pkg/helper.py", "pkg/__init__.py"
+        # These are valid distinctive context shapes; their unrelated bodies
+        # must not become call leads or cause blanket compiler-grammar refusal.
+        good = (
+            '"""docstring"""\nfrom __future__ import annotations\nfrom __future__ import division\npass\n',
+            "from . import unrelated\n",
+            "for item in ():\n    break\n",
+            "while False:\n    continue\n",
+            "for item in ():\n    for other in ():\n        pass\n    else:\n        break\n",
+            "def unrelated(x, /, y=0, *args, z=1, **kwargs):\n    return unknown(x)\n",
+            "def unrelated(xs):\n    for x in xs:\n        if x: break\n        continue\n    else:\n        return None\n    return x\n",
+            "def unrelated():\n    x = 1\n    def nested():\n        nonlocal x\n        return x\n    return nested()\n",
+            "def unrelated():\n    x = 1\n    class Nested:\n        nonlocal x\n        x = 2\n    return x\n",
+            "def unrelated(): yield from ()\n",
+            "async def unrelated(): return await fetch()\n",
+            "async def unrelated(xs): return [await fetch(x) for x in xs]\n",
+            "def unrelated(xs): return (await fetch(x) for x in xs)\n",
+            "def unrelated(xs): return [x for x in (yield xs)]\n",
+            "def unrelated(): return lambda: (yield 1)\n",
+            "def unrelated(a,b): return unknown(**a, **b)\n",
+        )
+        for initializer in good:
+            with self.subTest(initializer=initializer):
+                snap, c = setup({MAIN: "from pkg import helper as h\ndef clean(x): return h.fold(x)\n",
+                                 helper: "def fold(x): return x\n", init: initializer},
+                                preserves=[(helper, "fold")])
+                h = loc.localize(snap, c, fail())
+                self.assertEqual(keys(h), [(MAIN, "clean"), (helper, "fold")])
+                self.assertEqual(h["preserve_case_ids"], ["guard0"])
+                self.assertFalse(h["widen"])
+
+        # A nested package's parent depth can make a relative level legitimate.
+        api, helper, init = "pkg/sub/api.py", "pkg/sub/helper.py", "pkg/sub/__init__.py"
+        snap, c = setup({api: "from . import helper as h\ndef clean(x): return h.fold(x)\n",
+                         helper: "def fold(x): return x\n", init: "from .. import unrelated\n"},
+                        entry=api, editable=(api,))
+        h = loc.localize(snap, c, fail())
+        self.assertEqual(keys(h), [(api, "clean"), (helper, "fold")])
+        self.assertFalse(h["widen"])
+
+    def test_initializer_context_validation_is_lazy_cached_and_not_direct_import_policy(self):
+        self.assertTrue(hasattr(loc, "_initializer_context_ok"), "no cached initializer context check")
+        helper, init = "pkg/helper.py", "pkg/__init__.py"
+        src = {MAIN: "from pkg import helper as h\nfrom . import helper as other\n"
+                     "def clean(x): return h.fold(x) + other.fold(x) + h.fold(x)\n",
+               helper: "def fold(x): return x\n", init: ""}
+        snap, c = setup(src, preserves=[(helper, "fold")])
+        with (patch.object(loc, "_parse", wraps=loc._parse) as parsed,
+              patch.object(loc, "_initializer_context_ok", wraps=loc._initializer_context_ok) as checked):
+            hint = loc.localize(snap, c, fail())
+        self.assertEqual(keys(hint), [(MAIN, "clean"), (helper, "fold")])
+        self.assertEqual(hint["preserve_case_ids"], ["guard0"])
+        self.assertFalse(hint["widen"])
+        self.assertEqual(parsed.call_count, 3)
+        self.assertEqual(checked.call_count, 1)
+
+        src[init] = "return None\n"
+        snap, c = setup(src)
+        with (patch.object(loc, "_parse", wraps=loc._parse) as parsed,
+              patch.object(loc, "_initializer_context_ok", wraps=loc._initializer_context_ok) as checked):
+            hint = loc.localize(snap, c, fail(), visible_paths=[MAIN, helper])
+        self.assertEqual(keys(hint), [(MAIN, "clean")])
+        self.assertTrue(hint["widen"])
+        self.assertEqual(parsed.call_count, 1)
+        self.assertEqual(checked.call_count, 0)
+
+        # This check is not a broader admission policy for direct imports.
+        for prefix, expression, selected in (
+            ("from pkg.helper import fold", "fold(x)", (helper, "fold")),
+            ("from pkg import actual", "actual(x)", (init, "actual")),
+        ):
+            src = {MAIN: prefix + "\ndef clean(x): return " + expression + "\n",
+                   helper: "def fold(x): return x\n",
+                   init: "def actual(x): return x\nreturn None\n"}
+            snap, c = setup(src, preserves=[selected])
+            with (patch.object(loc, "_parse", wraps=loc._parse) as parsed,
+                  patch.object(loc, "_initializer_context_ok", wraps=loc._initializer_context_ok) as checked):
+                hint = loc.localize(snap, c, fail())
+            self.assertEqual(keys(hint), [(MAIN, "clean"), selected])
+            self.assertEqual(hint["preserve_case_ids"], ["guard0"])
+            self.assertFalse(hint["widen"])
+            self.assertEqual(checked.call_count, 0)
+            self.assertEqual(parsed.call_count, 2)
