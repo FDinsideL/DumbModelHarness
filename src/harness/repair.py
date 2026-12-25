@@ -46,6 +46,8 @@ def compose(base,contract,prior,reads,action,expected_base,expected_contract,exp
     owner_regions=workspace.enforce_regions(base,candidate,contract)
     if candidate.digest!=expected_candidate:
         raise ValueError("stale prior candidate digest")
+    if not contract.cases:
+        raise ValueError("retained repair proposal requires at least one declared case")
     spans,shown=_visible(candidate,contract,reads,all_spans,anchored and not line_ranges,large_view)
     spans,shown,issued,alias=engine.complete_line_views(candidate,base,contract,spans,shown,1,anchored=anchored,line_ranges=line_ranges,all_spans=all_spans,large_view=large_view)
     reply=anchors.parse_action(action,**({"allow_ranges":True} if issued else {})) if anchored else model.parse_action(action)
