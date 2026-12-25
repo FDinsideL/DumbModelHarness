@@ -20,6 +20,42 @@ Try the portable interface with a self-contained example bundle:
 PYTHONPATH=src python3 -B -m harness portable frame < examples/csvjson/portable-frame.json
 ```
 
+On Windows PowerShell from the checkout root (Python 3.11+ installed):
+
+```powershell
+$env:PYTHONPATH = 'src'
+Get-Content -Raw examples/csvjson/portable-frame.json | python -B -m harness portable frame
+```
+
+To try the complete portable code-change cycle, use the existing CSV fixture and
+its supplied reference action. There is no need for a model or an API key.
+The following Python command works in PowerShell with the environment setting
+above; in a POSIX shell set `export PYTHONPATH=src` and use `python3` if needed.
+
+```sh
+python -B -c "import json, pathlib, subprocess, sys
+fixture = pathlib.Path('examples/csvjson')
+bundle = json.loads((fixture / 'portable-frame.json').read_bytes())
+action = json.loads((fixture / 'reference-action.json').read_bytes())
+def call(operation, request):
+    result = subprocess.check_output([sys.executable, '-B', '-m', 'harness', 'portable', operation], input=json.dumps(request).encode('utf-8'))
+    return json.loads(result)
+frame = call('frame', bundle)
+pinned = dict(bundle, base_digest=frame['base'], contract_digest=frame['contract'])
+proposal = call('propose', dict(pinned, action=action))
+inspection = call('inspect', dict(pinned, patch=proposal['diagnostic_patch']))
+print(proposal['diagnostic_patch'])
+print(inspection['status'], inspection['observed_checks'], inspection['original_written'])"
+```
+
+This uses the portable version-1 bundle format: source bytes and integer file modes
+belong to the trusted caller; the model supplies only an action using the issued
+span IDs. If using your own model, send only the `messages` from the frame, retain
+the original bundle and both digests, and put the returned JSON action in
+`action` when proposing. Inspection checks whether the diagnostic diff applies
+to those supplied bytes. Expected final line: `unverified 0 False`. No fixture
+code runs; the real checkout is not attested or modified.
+
 Or, on a supported Linux checkout, inspect a supplied fixture patch:
 
 ```sh

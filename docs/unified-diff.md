@@ -28,10 +28,15 @@ PIN=$(python3 -c 'import json;print(json.load(open("frame.json"))["frame_digest"
 weak-harness import-diff --repo examples/csvjson/project \
   --contract examples/csvjson/contract.json --file csvjson.py \
   --frame-digest "$PIN" --action low.diff --out "$NEW_EXTERNAL_OUT"
-weak-harness check --repo examples/csvjson/project \
-  --contract examples/csvjson/contract.json --python-wasi "$RUNTIME_DIR" \
+weak-harness inspect --repo examples/csvjson/project \
+  --contract examples/csvjson/contract.json \
   --patch "$NEW_EXTERNAL_OUT/diagnostic-unverified.diff"
 ```
+
+Both import and inspection are static and remain **unverified**. The historical
+follow-up used `check --python-wasi` with a qualified runtime to measure behavior;
+that follow-up is disabled by the current security hold. Do not run it or replace
+it with host execution.
 
 Choose a **new** output directory outside the source tree. The stateless frame requires a resolved contract; if material change obligations require measured original evidence, use the measured run instead. Optional `--from-patch` and `--candidate-digest` start from a retained candidate; use both on frame and import, and present the **new** frame digest. The digest binds exact displayed files, modes, original/current snapshots, contract and message content. It does not prove that a model read them. Import returns an **unverified** cumulative patch and records zero checks. Only the normal measured verifier can export a verified patch.
 
