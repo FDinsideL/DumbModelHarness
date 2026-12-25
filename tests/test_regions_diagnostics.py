@@ -105,6 +105,55 @@ class RegionDiagnosticTests(unittest.TestCase):
         self.assertEqual(set(detail(changed,s,shown,[change("v0:s1","start","end")])),
                          {"reason","edit","applied"})
 
+    def test_multiline_heads_at_generated_later_span_start(self):
+        head = "  표지 = '눈'".encode()
+        for sep in (b"\n", b"\r\n", b"\r"):
+            with self.subTest(sep=sep):
+                first = head+sep
+                prefix = first+b"#"+b"."*(1599-len(first)-len(sep))+sep
+                row = first+b"actual"+sep
+                raw = prefix+row*3
+                t,s,_ = fixture(raw)
+                key = "v0:s2"
+                self.assertEqual((len(prefix),s[key].start,s[key].old),(1600,1600,row*3))
+                before = t.digest
+                d = detail(t,s,{key},[change(key,(first+b"wrong tail").decode(),"NEVER_ECHO")])
+                self.assertEqual((d["reason"],d["count"],d["at"],d["applied"],d["head_at"]),
+                                 ("anchor_not_found",0,[],False,[0,len(row)]))
+                self.assertNotIn("wrong tail",json.dumps(d))
+                self.assertNotIn("NEVER_ECHO",json.dumps(d))
+                self.assertTrue(d.get("context"))
+                for pos,text in d["context"]:
+                    part = text.encode()
+                    self.assertEqual(s[key].old[pos:pos+len(part)],part)
+                self.assertEqual((t.digest,t.files["x.py"].data),(before,raw))
+
+    def test_multiline_heads_require_exact_physical_seams(self):
+        head = b"head"
+        row = head+b"\r\nactual\r\n"
+        for prefix,visible,suffix,sep,expected in (
+            (b"mid-line ",row*2,b"",b"\r\n",[len(row)]),
+            (b"prior\r",b"\n"+row,b"",b"\r\n",[1]),
+            (b"",row+head+b"\rmore\r",b"",b"\r",[len(row)]),
+            (b"prior\n",head+b"\r",b"\nactual",b"\r",[]),
+            (b"prior\r",head+b"\r",b"actual",b"\r",[0]),
+        ):
+            with self.subTest(prefix=prefix,visible=visible,suffix=suffix,sep=sep):
+                raw = prefix+visible+suffix
+                t,_,_ = fixture(raw)
+                key = "v0:s1"
+                s = {key:engine.Span("x.py",len(prefix),len(prefix)+len(visible),
+                                     visible,True,not suffix)}
+                before = t.digest
+                d = detail(t,s,{key},[change(key,(head+sep+b"wrong tail").decode(),"x")])
+                self.assertEqual((d["reason"],d["count"],d["at"],d["applied"]),
+                                 ("anchor_not_found",0,[],False))
+                self.assertEqual(d.get("head_at",[]),expected)
+                for pos,text in d.get("context",[]):
+                    part = text.encode()
+                    self.assertEqual(visible[pos:pos+len(part)],part)
+                self.assertEqual((t.digest,t.files["x.py"].data),(before,raw))
+
     def test_bounded_match_listing_and_valid_byte_context(self):
         # Deliberately repetitive source crossing UTF-8/control boundaries.
         raw=("🧊\t\x01"*44+"가가가"*45).encode()

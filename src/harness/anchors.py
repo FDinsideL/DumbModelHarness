@@ -47,18 +47,44 @@ class AnchorError(wire.ModelError):
                          + ("; count="+str(count)+"; at="+str(list(at)) if count is not None else ""))
 
 
-def _hits(raw, needle, *, line=False, at_file_start=False):
+def _hits(raw, needle):
     """Overlapping literal byte matches, count all but keep only the first two."""
     n, starts, pos = 0, [], 0
     while True:
         at = raw.find(needle,pos)
         if at < 0:
             return n, tuple(starts)
-        if not line or (at == 0 and at_file_start) or (at > 0 and raw[at-1] in (10,13)):
-            n += 1
-            if len(starts) < 2:
-                starts.append(at)
+        n += 1
+        if len(starts) < 2:
+            starts.append(at)
         pos = at+1
+
+
+def _line_heads(raw, needle, *, at_line_start, after_span_lf):
+    """First two literal complete-line diagnostic offsets, not anchor counts."""
+    heads, pos, width, size = [], 0, len(needle), len(raw)
+    cr_only = needle.endswith(b"\r")
+    check_cr = cr_only
+    while len(heads) < 2:
+        at = raw.find(needle,pos)
+        if at < 0:
+            break
+        end = at + width
+        # The caller supplies a nonblank first line plus its separator.
+        # No physical line can start inside this match; skip its entirety.
+        pos = end
+        if cr_only and (raw[end] == 10 if end < size else after_span_lf):
+            if check_cr:
+                check_cr = False
+                # A CR immediately followed by LF is not a CR-only separator.
+                # Once a false prefix is encountered, rule out a span with no
+                # standalone CR using bounded byte counts, including its seam.
+                if raw.count(b"\r") == raw.count(b"\r\n") + int(after_span_lf and raw.endswith(b"\r")):
+                    break
+            continue
+        if (at_line_start if at == 0 else raw[at-1] in (10,13)):
+            heads.append(at)
+    return tuple(heads)
 
 
 def _context(raw, at):
@@ -158,7 +184,12 @@ def apply(tree, spans, shown, edits):
                 # literal line may still offer a separately labelled starting point.
                 match = re.match(rb"([^\r\n]*)(?:\r\n|[\r\n])",old)
                 if match and match[1].strip() and match.end() < len(old):
-                    _, head = _hits(s.old,match[0],line=True,at_file_start=s.start==0)
+                    # Consult only the physical seams; the literal search and
+                    # any returned context remain strictly inside s.old.
+                    starts_line = (s.start == 0 or data[s.start-1] in (10,13)
+                                   and data[s.start-1:s.start+1] != b"\r\n")
+                    head = _line_heads(s.old,match[0],at_line_start=starts_line,
+                                       after_span_lf=data[s.stop:s.stop+1] == b"\n")
             raise AnchorError("anchor_ambiguous" if count else "anchor_not_found",index,
                               span=key,count=count,at=at,head_at=head,
                               replacement_present=(bool(new and new in s.old) if not count else None),

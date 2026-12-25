@@ -70,6 +70,8 @@ ROSTER = (
     'test_verify.PerformanceHelperTests.test_median_preserves_unknown_validation_reasons',
     'test_workspace.PortableWorkspaceTests.test_unicode_in_memory_is_platform_independent',
     'test_workspace.PortableWorkspaceTests.test_unsupported_live_capture_does_not_disable_core_or_open_paths',
+    'test_regions_diagnostics.RegionDiagnosticTests.test_multiline_heads_at_generated_later_span_start',
+    'test_regions_diagnostics.RegionDiagnosticTests.test_multiline_heads_require_exact_physical_seams',
     'test_contract.ContractTests.test_platform_without_descriptor_keeps_in_memory_api',
     'test_contract.ContractTests.test_reject_scope_and_unbound_argv',
     'test_contract.ContractTests.test_ordered_json_accepts_finite_decimal_literals_and_raw_roundtrip',
@@ -162,7 +164,7 @@ def test_ids(group):
 def run_roster():
     loader = unittest.TestLoader()
     suite = loader.loadTestsFromNames(ROSTER)
-    if loader.errors or len(ROSTER) != 72 or len(set(ROSTER)) != 72:
+    if loader.errors or len(ROSTER) != 74 or len(set(ROSTER)) != 74:
         raise SystemExit("Invalid reviewed portable roster")
     if tuple(test_ids(suite)) != ROSTER:
         raise SystemExit("Portable test discovery did not match the exact reviewed roster")
