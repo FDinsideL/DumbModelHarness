@@ -117,6 +117,9 @@ def _render(base,current,contract,windows):
         request+='Only owner-confirmed byte intervals may change; other window bytes are read context: '+_canonical(owner_regions).decode('ascii')+'\n'
     if additional:
         request+='Additional owner facts:\n'+_canonical(additional).decode('ascii')+'\n'
+    if contract.cases:
+        from .engine import _visible_cases
+        request+='Declared public cases (expected behavior; not observations): '+_canonical(_visible_cases(contract)).decode('ascii')+'\n'
     request+='Explicit current source windows (absolute first/last, byte start/stop, and terminator runs are metadata; N| rows are relative):\n'+'\n\n'.join(sections)
     messages=[{'role':'system','content':_POLICY},{'role':'user','content':request}]
     cost=sum(len(x['content'].encode('utf8')) for x in messages)

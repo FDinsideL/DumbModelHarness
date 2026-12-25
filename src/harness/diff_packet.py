@@ -36,6 +36,9 @@ def render(base,current,contract,paths):
     additional={s.id:s.text for s in contract.sources if s.origin=="owner" and s.text!=contract.intent}
     if additional:
         request+='Additional owner facts:\n'+json.dumps(additional,ensure_ascii=False,sort_keys=True,separators=(',',':'))+'\n'
+    if contract.cases:
+        from .engine import _visible_cases
+        request+='Declared public cases (expected behavior; not observations): '+_canonical(_visible_cases(contract)).decode('ascii')+'\n'
     request+='\nComplete authorized file source; read by declared UTF-8 byte lengths:\n'+'\n\n'.join(frames)
     msgs=[{'role':'system','content':policy},{'role':'user','content':request}]
     cost=sum(len(x['content'].encode()) for x in msgs);_need(cost<=MAX_FRAME,'complete model frame exceeds byte limit')
