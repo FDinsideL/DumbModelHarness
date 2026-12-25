@@ -2,7 +2,7 @@
 
 > **Native WASI security hold.** Native function execution is temporarily disabled. The compatibility and measured examples below describe the prior profile; static eligibility and framing remain available. Do not execute the old runtime or bypass the hold. Do not fall back to unsandboxed host execution. [Runtime hold and requalification](python-wasi.md).
 
-This **separate artifact** selects `public-function-json/exact-attribute-error-v2` when using the existing single-source `--call-functions` switch. It does not replace the v0.8 release. Different profile/source bytes produce a different environment fingerprint and old receipts are not reusable.
+The held single-source `--call-functions` profile has base identifier `public-function-json/exact-attribute-error-v2`; if any selected case uses `"observe":"caller-arguments"`, the profile adds `/caller-arguments-v1`. Different profile/source bytes produce a different environment fingerprint and old receipts are not reusable.
 
 Why: older pure-Python modules often spell the implicit builtin base explicitly: `class Amount(object): ...`. Such a module can expose ordinary module-level functions with JSON inputs and results without asking the harness to construct or serialize arbitrary objects on the user's behalf.
 
