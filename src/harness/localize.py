@@ -16,7 +16,11 @@ _MAX_MODULE = 32_768
 _MAX_TOTAL = 65_536
 _MAX_PATHS = 3
 _MAX_OUTPUT = 2048
+_TYPE_ALIAS = getattr(ast, "TypeAlias", None)
 _SCOPE = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+if _TYPE_ALIAS is not None:
+    _SCOPE += (_TYPE_ALIAS,)
+_COMPREHENSION = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 
 
 def _name(s):
@@ -61,13 +65,93 @@ def _parse(data):
         return None
 
 
-def _walk(body):
-    """Walk this lexical body, not bodies/decorators of nested definitions."""
+def _target_names(target):
+    # Attributes and subscriptions can be assigned to, but do not bind their base.
+    if isinstance(target, ast.Name):
+        yield target.id
+    elif isinstance(target, (ast.List, ast.Tuple)):
+        for item in target.elts:
+            yield from _target_names(item)
+    elif isinstance(target, ast.Starred):
+        yield from _target_names(target.value)
+
+
+def _annotation_bindings(annotations, scope):
+    # No annotation execution assumption: older Python scoping can still make
+    # an annotation's store a lexical binding, even for a local annotation.
+    for item in _walk(annotations, scope=scope):
+        if isinstance(item, ast.Name) and isinstance(item.ctx, (ast.Store, ast.Del)):
+            yield item
+
+
+def _walk(body, hidden=None, scope=frozenset()):
+    """Walk the enclosing lexical body; remember comprehension-local names."""
     todo = list(reversed(body))
     while todo:
         n = todo.pop()
+        if scope and isinstance(n, ast.Name) and n.id in scope:
+            if hidden is not None:
+                hidden.add(n)
+            continue
         yield n
-        if not isinstance(n,_SCOPE):
+        if not n._fields:
+            continue
+        if isinstance(n, _COMPREHENSION):
+            # All targets are lexical locals, even in an earlier filter.
+            # Only the outermost iterable is evaluated outside. Other stores
+            # such as walrus targets still belong to the containing scope.
+            clauses = n.generators
+            yield from _walk([clauses[0].iter], hidden, scope)
+            inner = scope.union(name for g in clauses for name in _target_names(g.target))
+            parts = [n.key, n.value] if isinstance(n, ast.DictComp) else [n.elt]
+            for i, g in enumerate(clauses):
+                if i:
+                    parts.append(g.iter)
+                parts.append(g.target)
+                parts.extend(g.ifs)
+            yield from _walk(parts, hidden, inner)
+        elif isinstance(n, _SCOPE):
+            # Definition headers can evaluate in the containing scope. Never
+            # walk a nested body or treat its formal parameters as bindings.
+            if type(n) is _TYPE_ALIAS:
+                # Alias names bind here; values and type parameters are lazy
+                # and have their own annotation scope, not this call graph.
+                todo.append(n.name)
+            elif isinstance(n, ast.ClassDef):
+                todo.extend(reversed(n.decorator_list))
+                bases = n.bases + [k.value for k in n.keywords]
+                # Generic class bases see their type parameters, unlike the
+                # decorators. Do not descend into lazy type parameter bounds.
+                params = getattr(n, "type_params", ())
+                if params:
+                    yield from _walk(bases, hidden, scope.union(p.name for p in params))
+                else:
+                    todo.extend(reversed(bases))
+            else:
+                args = n.args
+                defaults = args.defaults + [d for d in args.kw_defaults if d is not None]
+                todo.extend(reversed(defaults))
+                if not isinstance(n, ast.Lambda):
+                    todo.extend(reversed(n.decorator_list))
+                    # Annotations are deferred by the pinned guest, but older
+                    # eager syntax may bind a containing name. Keep potential
+                    # bindings only, never speculate on calls from annotations.
+                    arguments = args.posonlyargs + args.args + args.kwonlyargs
+                    annotations = [a.annotation for a in (*arguments, args.vararg, args.kwarg)
+                                   if a is not None and a.annotation is not None]
+                    if n.returns is not None:
+                        annotations.append(n.returns)
+                    if annotations:
+                        yield from _annotation_bindings(annotations, scope)
+        elif type(n) is ast.AnnAssign:
+            # The target and supplied value belong to ordinary evaluation;
+            # local variable annotations do not execute and other annotation
+            # evaluation modes differ. Keep possible bindings, not call leads.
+            todo.append(n.target)
+            if n.value is not None:
+                todo.append(n.value)
+            yield from _annotation_bindings([n.annotation], scope)
+        else:
             todo.extend(reversed(list(ast.iter_child_nodes(n))))
 
 
@@ -102,9 +186,7 @@ def _index(path,mod):
     def add(name, target):
         bindings[name] = None if name in bindings else target
     for s in mod.body:
-        if isinstance(s,ast.FunctionDef) and not s.decorator_list:
-            add(s.name,("def",s))
-        elif isinstance(s,ast.ImportFrom):
+        if isinstance(s,ast.ImportFrom):
             origin = _from_module(path,s)
             for a in s.names:
                 if a.name == "*":
@@ -114,20 +196,21 @@ def _index(path,mod):
             for a in s.names:
                 add(a.asname or a.name.split(".")[0], ("import",a.name,a.asname))
         else:
+            target = ("def",s) if isinstance(s,ast.FunctionDef) and not s.decorator_list else None
             for n in _walk([s]):
                 for name in _bound(n):
                     if name == "*":
                         return {}
-                    add(name,None)
+                    add(name,target if n is s else None)
     return bindings
 
 
-def _chain(n):
+def _chain(n, hidden):
     # Only a direct name or plain dotted name; no getattr/call/subscript/chaining.
     names = []
     while isinstance(n,ast.Attribute) and len(names) < 6 and _name(n.attr):
         names.append(n.attr); n=n.value
-    return [n.id,*reversed(names)] if isinstance(n,ast.Name) and _name(n.id) else []
+    return [n.id,*reversed(names)] if isinstance(n,ast.Name) and n not in hidden and _name(n.id) else []
 
 
 def localize(snapshot,contract,witness,*,visible_paths=None):
@@ -204,7 +287,8 @@ def localize(snapshot,contract,witness,*,visible_paths=None):
         p,fn,basis=todo.pop(0)
         locations.append({"path":p,"symbol":fn.name,"start":fn.lineno,"end":fn.end_lineno,"basis":basis,
                           "writable":p in snapshot.editable and p in contract.edit_paths})
-        nodes=list(_walk(fn.body))
+        hidden=set()
+        nodes=list(_walk(fn.body,hidden))
         shadow={n.arg for n in ast.iter_child_nodes(fn.args) if isinstance(n,ast.arg)}
         shadow.update(name for n in nodes for name in _bound(n))
         calls = sorted((n for n in nodes if isinstance(n,ast.Call)),key=lambda n:(n.lineno,n.col_offset))
@@ -216,7 +300,7 @@ def localize(snapshot,contract,witness,*,visible_paths=None):
                and bindings.get(n.id) and bindings[n.id][0] in ("from","import") for n in nodes):
             widen=True
         for call in calls:
-            names=_chain(call.func)
+            names=_chain(call.func,hidden)
             if not names:
                 widen=True; continue
             leader,*rest=names
