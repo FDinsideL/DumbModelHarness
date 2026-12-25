@@ -107,6 +107,7 @@ def _args(argv):
                 sub.add_argument("--from-patch",type=Path,help="resume from the patch in a measured repair frame")
                 sub.add_argument("--candidate-digest",help="required with --from-patch; unchanged captured candidate")
         elif action=="run":
+            sub.add_argument("--retain-read-windows",action="store_true",help="reissue previously paid unchanged source windows under fresh revision IDs; existing frame/read limits apply")
             sub.add_argument("--unified-diffs",action="store_true",help="also accept raw unified diffs for completely shown writable files; scoped numeric hunk metadata recovery only")
             sub.add_argument("--endpoint",help="explicit loopback model URL, no implicit network calls")
             sub.add_argument("--model",help="single model identity; requires --endpoint")
@@ -150,6 +151,7 @@ def main(argv=None):
         if ranges and args.command=="check" and not args.repair_frame:
             raise ValueError("--line-ranges on check requires --repair-frame")
         range_opts={"line_ranges":True} if ranges else {}
+        retain_opts={"retain_read_windows":True} if getattr(args,"retain_read_windows",False) else {}
         large_view=getattr(args,"large_view",False)
         if large_view and not args.all_spans:
             raise ValueError("--large-view is only for explicit --all")
@@ -290,7 +292,7 @@ def main(argv=None):
                                 return engine._answer("unverified","package_acceptance_deadline",base,contract,env)
                             result=engine.run(base,contract,env,runner,adapter,anchored=anchored,
                                 syntax_inspector=syntax,function_leads=True,limits=engine.Limits(seconds=seconds),
-                                **({"unified_diffs":True} if args.unified_diffs else {}),**range_opts)
+                                **({"unified_diffs":True} if args.unified_diffs else {}),**range_opts,**retain_opts)
                         if pinned is not None:
                             result["preservation_digest"]=pinned["digest"]
                         return result
@@ -329,7 +331,7 @@ def main(argv=None):
                             time_opts=({"limits":engine.Limits(seconds=max(0.0,min(
                                 engine.Limits().seconds,deadline-time.monotonic())))}
                                 if gate is not None else {})
-                            result = engine.run(base,contract,env,runner,adapter,anchored=anchored,syntax_inspector=syntax,function_leads=functions,**({"unified_diffs":True} if args.unified_diffs else {}),**time_opts,**range_opts)
+                            result = engine.run(base,contract,env,runner,adapter,anchored=anchored,syntax_inspector=syntax,function_leads=functions,**({"unified_diffs":True} if args.unified_diffs else {}),**time_opts,**range_opts,**retain_opts)
                         if pinned is not None:
                             result["preservation_digest"]=pinned["digest"]
                         if runtime_dir is not None:

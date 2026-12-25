@@ -576,3 +576,441 @@ class NoObservedEffectTests(unittest.TestCase):
                 self.assertEqual("helper=1" in source,not enabled)
                 if enabled:self.assertEqual(adapter.frames[1]["witness"]["action_feedback"]["reason"],"no_observed_effect")
         self.assertEqual(self.base.files["toy.py"].data,b"n=0\n")
+
+
+class RetainedReadWindowTests(unittest.TestCase):
+    """Inert multi-step fixture; no subject or model execution."""
+    A, B, R = "a_format.py", "b_parse.py", "notes.txt"
+    A0, A1 = b"format_value = 0\n", b"format_value = 100\n"
+    B0, B1 = b"parse_value = 0\r\n", b"parse_value = 1\r\n"
+    note = b"KEEP-UNISSUED-CONTEXT\n"
+    env = "synthetic-window-reissue"
+
+    def tree(self, a=None, b=None, *, editable=None, bmode=0o600):
+        return ws.Snapshot({
+            self.A:ws.FileEntry(self.A0 if a is None else a,0o640),
+            self.B:ws.FileEntry(self.B0 if b is None else b,bmode),
+            self.R:ws.FileEntry(self.note,0o644)},
+            frozenset((self.A,self.B) if editable is None else editable))
+
+    def contract(self, *, intent=None, functions=False):
+        from harness.contract import Contract, Case, Source
+        c=Contract.from_request(intent or "Correct formatting and parsing independently; keep existing output.",
+                                read_paths=(self.A,self.B,self.R),edit_paths=(self.A,self.B))
+        aa=("python",self.A,"format_value") if functions else ("python",self.A)
+        bb=("python",self.B,"parse_value") if functions else ("python",self.B)
+        inputs=('{"args":[],"kwargs":{}}','{"args":[],"kwargs":{}}','{"args":[1],"kwargs":{}}') if functions else ("format","parse","existing")
+        return c.revise(sources=(Source("format","owner","Correct the formatting example."),
+                                 Source("parse","owner","Correct the parsing example.")),
+            change_obligations=("format","parse"),cases=(
+                Case("format-change","change",aa,"format",stdin=inputs[0],stdout="A",exit_code=0),
+                Case("parse-change","change",bb,"parse",stdin=inputs[1],stdout="B",exit_code=0),
+                Case("keep-existing","preserve",aa,"request",stdin=inputs[2],stdout="P",exit_code=0)))
+
+    def runner(self, states):
+        from harness import verify
+        table={tree.digest:values for tree,values in states}
+        env=self.env
+        class Recorded:
+            def __init__(self):self.events=[]
+            def run(self,tree,case,environment,*,fresh):
+                assert fresh and environment==env
+                self.events.append((tree.digest,case.id))
+                if tree.digest not in table:
+                    raise verify.RunUnavailable("unknown inert fixture snapshot")
+                index=("format-change","parse-change","keep-existing").index(case.id)
+                return verify.Observation(0,table[tree.digest][index].encode(),b"")
+        return Recorded()
+
+    @staticmethod
+    def key(obj,path):
+        return next(k for k,v in obj["spans"].items() if v.startswith(path+" bytes "))
+
+    @classmethod
+    def body(cls,obj,path):
+        return obj["spans"][cls.key(obj,path)].partition("\n")[2].encode() if "\n" in obj["spans"][cls.key(obj,path)] else None
+
+    @classmethod
+    def edit(cls,obj,path,old,new):
+        return {"action":"propose","edits":[{"span":cls.key(obj,path),"old":old,"new":new}]}
+
+    @staticmethod
+    def script(choose):
+        import json
+        class Script:
+            def __init__(self):self.frames=[];self.actions=[];self.charges=[]
+            def count_input(self,frame,**kw):
+                assert frame.prompt_bytes==sum(len(x["content"].encode()) for x in frame.messages())
+                self.charges.append(frame.prompt_bytes)
+                return frame.prompt_bytes
+            def generate(self,frame,*args,**kw):
+                obj=json.loads(frame._working)
+                self.frames.append(frame)
+                action=choose(frame,obj,len(self.frames))
+                self.actions.append(action)
+                if action=={"action":"propose","edits":[]}:
+                    return model._finished_text(json.dumps(action),model.Usage(source="synthetic"),
+                                                anchored=True,allow_find=frame.allow_find)
+                return model.Generation(anchors.parse_action(json.dumps(action),allow_find=frame.allow_find),model.Usage(source="synthetic"),"stop")
+        return Script()
+
+    def simple_script(self, last_b=None, new_a="format_value = 100"):
+        last_b=self.B0 if last_b is None else last_b
+        def choose(frame,obj,n):
+            if n==1:
+                assert frame.allow_span_read and frame.allow_find and self.body(obj,self.B) is None
+                assert obj["spans"][self.key(obj,self.B)].endswith("; read to see")
+                return {"action":"read","span":self.key(obj,self.B)}
+            if n==2:
+                assert self.body(obj,self.B)==last_b and not frame.allow_span_read
+                return self.edit(obj,self.A,"format_value = 0",new_a)
+            assert n==3 and self.key(obj,self.B)=="v1:s2"
+            assert not frame.allow_span_read and not frame.allow_find
+            assert '{"action":"read","span":"ID"}' not in frame.messages()[0]["content"]
+            if self.body(obj,self.B)==last_b:
+                return self.edit(obj,self.B,"parse_value = 0","parse_value = 1")
+            assert self.body(obj,self.B) is None and obj["spans"]["v1:s2"].endswith("; not shown")
+            return {"action":"decline","reason":"Current B source not shown; no additional read available."}
+        return self.script(choose)
+
+    def checked_run(self,base,contract,runner,script,limits,**kw):
+        pin=(base.digest,base.files,base.editable,contract.digest)
+        result=engine.run(base,contract,self.env,runner,script,limits,anchored=True,**kw)
+        self.assertEqual((base.digest,base.files,base.editable,contract.digest),pin)
+        self.assertFalse(result["original_written"])
+        self.assertEqual([a["input_tokens"] for a in result["attempts"]],script.charges)
+        self.assertEqual(result["reserved_tokens"],sum(a["input_tokens"]+a["reserved_output"] for a in result["attempts"]))
+        return result
+
+    def test_opt_in_paid_window_completes_and_default_unchanged(self):
+        base,partial,final=self.tree(),self.tree(self.A1),self.tree(self.A1,self.B1)
+        self.assertEqual((base.digest,partial.digest,final.digest),(
+            "e1e1274c699b12c7ff4928468454645ba8cd089de2dbbf37894bda5f07da61e6",
+            "e66b8b8aefd60a7becba078c23b5eef9e385953f072e589dbbc3a7ec6c570fa1",
+            "74a3c4d6fd5551af7bc1b053c80aa38804e2c515f640dbc10ec860c5e3282dd3"))
+        c=self.contract();limits=engine.Limits(calls=6,candidates=3,reads=1,tokens=64000,output=512,seconds=30)
+        states=((base,("oldA","oldB","P")),(partial,("A","oldB","P")),(final,("A","B","P")))
+        for enabled in (False,True):
+            with self.subTest(enabled=enabled):
+                runner=self.runner(states);script=self.simple_script()
+                q=self.checked_run(base,c,runner,script,limits,retain_read_windows=enabled)
+                self.assertEqual(q["calls"],3)
+                self.assertEqual(script.actions[0]["span"],"v0:s2")
+                self.assertEqual(q["attempts"][1]["candidate"],partial.digest)
+                self.assertEqual(q["attempts"][1]["status"],"no_verified_patch")
+                self.assertTrue(all(self.note.decode().strip() not in str(f.messages()) for f in script.frames))
+                self.assertEqual([a["action"] for a in script.actions],["read","propose","propose" if enabled else "decline"])
+                if enabled:
+                    self.assertEqual(script.actions[-1]["edits"][0]["span"],"v1:s2")
+                    self.assertEqual((q["status"],q["reason"],q["candidate"]),("observed_checks_passed","fresh_patch_replay",final.digest))
+                    self.assertEqual(ws.apply_patch(base,q["patch"]),final)
+                    self.assertEqual(ws.apply_patch(final,ws.patch(final,base)),base)
+                    self.assertEqual(final.files[self.R],base.files[self.R])
+                    self.assertTrue(all(final.files[p].mode==base.files[p].mode for p in base.files))
+                    for i in ("format-change","parse-change","keep-existing"):
+                        self.assertEqual(runner.events.count((final.digest,i)),4)
+                else:
+                    self.assertEqual((q["status"],q["reason"]),("no_verified_patch","model_declined"))
+                    self.assertNotIn("patch",q)
+                    self.assertEqual({d for d,_ in runner.events},{base.digest,partial.digest})
+                    self.assertTrue(all(runner.events.count((partial.digest,i))==2 for i in ("format-change","parse-change","keep-existing")))
+        # A charged literal lookup is not a displayed span or future grant.
+        def find_only(frame,obj,n):
+            if n==1:
+                assert frame.allow_find
+                return {"action":"find","literal":"parse_value","path":self.B}
+            if n==2:
+                assert self.body(obj,self.B) is None and "source_lookup" in obj["witness"]
+                return self.edit(obj,self.A,"format_value = 0","format_value = 100")
+            assert n==3 and self.body(obj,self.B) is None and not frame.allow_span_read
+            return {"action":"decline","reason":"Window was never issued."}
+        script=self.script(find_only)
+        q=self.checked_run(base,c,self.runner(states),script,limits,retain_read_windows=True)
+        self.assertEqual((q["reason"],q["calls"]),("model_declined",3))
+        self.assertEqual([a["action"] for a in script.actions],["find","propose","decline"])
+        self.assertNotIn("patch",q)
+        # Retained source is a new exact view, not a valid old ID. Without
+        # actual disclosure even the fresh ID is not an authorized edit.
+        fresh=engine._spans(partial,c.edit_paths,1,self.A)
+        for key,shown in (("v0:s2",set(fresh)),("v1:s2",{"v1:s1"})):
+            with self.assertRaises(anchors.AnchorError) as err:
+                engine.apply_wire(partial,c,base.digest,fresh,shown,[{"span":key,"old":"parse_value = 0","new":"parse_value = 1"}],anchored=True,original=base)
+            self.assertEqual(err.exception.code,"span_not_issued_or_not_editable")
+        old_spans=engine._spans(base,c.edit_paths,0,self.A)
+        old_views=engine.range_views(base,c,base.digest,old_spans,{"v0:s2"})
+        fresh_views=engine.range_views(partial,c,base.digest,fresh,{"v1:s2"})
+        self.assertEqual((len(old_views),len(fresh_views)),(1,1))
+        old_id=next(iter(old_views));fresh_id=next(iter(fresh_views))
+        self.assertNotEqual(old_id,fresh_id)
+        edit={"view":old_id,"first":1,"last":1,"new_lines":["parse_value = 1"]}
+        with self.assertRaises(model.NativeEditError) as err:
+            engine.apply_wire(partial,c,base.digest,fresh,{"v1:s2"},[edit],
+                anchored=True,issued=fresh_views,original=base)
+        self.assertEqual(err.exception.detail["reason"],"unknown_view")
+        fixed=engine.apply_wire(partial,c,base.digest,fresh,{"v1:s2"},[{**edit,"view":fresh_id}],
+            anchored=True,issued=fresh_views,original=base)
+        self.assertEqual(fixed,final)
+
+    def test_paid_window_exact_identity_only(self):
+        from dataclasses import replace
+        from harness.contract import EditRegion
+        c=self.contract();base=self.tree();partial=self.tree(self.A1)
+        def select(old,new,contract=c,digest=None,shown=None,paid=None,oldg=(),newg=(),old_spans=None,new_spans=None):
+            old_spans=engine._spans(old,contract.edit_paths,0,self.A) if old_spans is None else old_spans
+            new_spans=engine._spans(new,contract.edit_paths,1,self.A) if new_spans is None else new_spans
+            shown={"v0:s1","v0:s2"} if shown is None else shown
+            paid={"v0:s2"} if paid is None else paid
+            return engine._reissue_paid_windows(old,new,contract,contract.digest if digest is None else digest,
+                old_spans,shown,paid,new_spans,oldg,newg)
+        self.assertEqual(select(base,partial),{"v1:s2"})
+        for current in (self.tree(self.A1,self.B1),self.tree(self.A1,bmode=0o644),self.tree(self.A1,editable=(self.A,)),
+                        self.tree(self.A1,self.B0+b"#"+b"x"*1599+b"\n")):
+            self.assertEqual(select(base,current),set())
+        self.assertEqual(select(base,partial,digest="0"*64),set())
+        self.assertEqual(select(base,partial,shown={"v0:s1"},paid={"v0:s2"}),set())
+        self.assertEqual(select(base,partial,shown={"v0:s1","v0:s2"},paid={"v0:s1"}),set())
+        self.assertEqual(select(base,partial,shown={"v0:s1","v0:s2"},paid=set()),set())
+        self.assertEqual(select(base,partial,shown={"v0:s1","v0:s2"},paid={"v0:s2","v0:s3"}),{"v1:s2"})
+        # Paid read-only context can be reissued, but remains read-only; old
+        # paid source becoming the ordinary new default is not accumulated.
+        self.assertEqual(select(base,partial,shown={"v0:s1","v0:s3"},paid={"v0:s3"}),{"v1:s3"})
+        self.assertFalse(engine._spans(partial,c.edit_paths,1,self.A)["v1:s3"].write)
+        self.assertEqual(select(base,self.tree(a=b"")),set())
+        lead=b"# "+b"x"*1593+b"\n";tail=b"parse_value = 0\n"
+        old=self.tree(b=lead+tail);shifted=self.tree(self.A1,lead[:-1]+b"x\n"+tail)
+        before=engine._spans(old,c.edit_paths,0,self.A);after=engine._spans(shifted,c.edit_paths,1,self.A)
+        paid={k for k,v in before.items() if v.path==self.B and v.old==tail}
+        self.assertEqual(len(paid),1)
+        self.assertEqual(select(old,shifted,shown=paid|{"v0:s1"},paid=paid,old_spans=before,new_spans=after),set())
+        # Duplicate geometry cannot become a fresh grant, even if bytes equal.
+        fresh=engine._spans(partial,c.edit_paths,1,self.A)
+        self.assertEqual(select(base,partial,new_spans={**fresh,"v1:s99":fresh["v1:s2"]}),set())
+        # Per-path validated owner mappings: another allowed change only stales
+        # its own coordinates; a changed mapped extent cannot be reissued.
+        def scoped(snap):
+            return c.revise(scope=replace(c.scope,edit_regions=tuple(
+                EditRegion(p,0,len(snap.files[p].data),snap.files[p].digest,snap.files[p].mode,"replace","request")
+                for p in c.edit_paths)))
+        explicit=scoped(base)
+        g0=ws.enforce_regions(base,base,explicit);g1=ws.enforce_regions(base,partial,explicit)
+        self.assertEqual(select(base,partial,contract=explicit,oldg=g0,newg=g1),{"v1:s2"})
+        wide=self.tree(b=lead+tail);grown=self.tree(self.A1,lead+tail+b"# extra\n")
+        explicit=scoped(wide);g0=ws.enforce_regions(wide,wide,explicit);g1=ws.enforce_regions(wide,grown,explicit)
+        v0=engine._spans(wide,explicit.edit_paths,0,self.A);v1=engine._spans(grown,explicit.edit_paths,1,self.A)
+        self.assertEqual(v0["v0:s2"],v1["v1:s2"])
+        self.assertEqual(select(wide,grown,contract=explicit,oldg=g0,newg=g1,old_spans=v0,new_spans=v1),set())
+
+    def test_paid_window_real_guidance_and_widen_charge_once(self):
+        from unittest.mock import patch
+        from harness import guidance
+        a0=b"def format_value():\n    return 0\n";a1=a0.replace(b"0",b"100")
+        b0=b"def parse_value():\r\n    return 0\r\n";b1=b0.replace(b"0",b"1")
+        base,partial,final=self.tree(a0,b0),self.tree(a1,b0),self.tree(a1,b1)
+        c=self.contract(functions=True)
+        states=((base,("oldA","oldB","P")),(partial,("A","oldB","P")),(final,("A","B","P")))
+        def choose(frame,obj,n):
+            assert self.body(obj,self.B)==b0 and not frame.allow_span_read
+            return self.edit(obj,self.A if n==1 else self.B,"return 0","return 100" if n==1 else "return 1")
+        actual=[];original=guidance.guided
+        def observed(*args,**kw):
+            result=original(*args,**kw);actual.append((kw["spare_reads"],result[2]));return result
+        with patch.object(guidance,"guided",side_effect=observed):
+            q=self.checked_run(base,c,self.runner(states),self.script(choose),
+                engine.Limits(reads=1,tokens=64000,output=512),retain_read_windows=True,function_leads=True)
+        self.assertEqual(actual,[(1,1),(0,0)])
+        self.assertEqual((q["reason"],q["calls"],q["candidate"]),("fresh_patch_replay",2,final.digest))
+        # A second partial with identical unresolved witness uses the existing
+        # widening path. Its second span is already paid; keep remaining read.
+        a2=self.A1.replace(b"100",b"101")
+        base,partial,partial2,final=self.tree(),self.tree(self.A1),self.tree(a2),self.tree(a2,self.B1)
+        c=self.contract()
+        states=((base,("oldA","oldB","P")),(partial,("A","oldB","P")),
+                (partial2,("A","oldB","P")),(final,("A","B","P")))
+        def widen_script(frame,obj,n):
+            if n==1:return {"action":"read","span":self.key(obj,self.B)}
+            if n==2:return self.edit(obj,self.A,"format_value = 0","format_value = 100")
+            if n==3:return self.edit(obj,self.A,"format_value = 100","format_value = 101")
+            assert n==4 and self.body(obj,self.B)==self.B0 and frame.allow_span_read
+            assert self.body(obj,self.R) is None
+            # R is an actually unshown third span and one paid read remains.
+            return self.edit(obj,self.B,"parse_value = 0","parse_value = 1")
+        q=self.checked_run(base,c,self.runner(states),self.script(widen_script),
+            engine.Limits(reads=2,candidates=3,tokens=64000,output=512),retain_read_windows=True)
+        self.assertEqual((q["reason"],q["calls"],q["candidate"]),("fresh_patch_replay",4,final.digest))
+
+    def test_paid_window_cap_failure_uses_exact_legacy_view_before_call(self):
+        from harness import verify, contrasts
+        a1=b"format_value = 100 #"+b"x"*1500+b"\n"
+        b0=b"parse_value = 0 #"+b"y"*1510+b"\r\n"
+        b1=b0.replace(b" = 0",b" = 1")
+        base,partial,final=self.tree(b=b0),self.tree(a1,b0),self.tree(a1,b1)
+        states=((base,("oldA","oldB","P")),(partial,("A","oldB","P")),(final,("A","B","P")))
+        c=self.contract()
+        def frame(tree,c,witness,version,ids):
+            spans=engine._spans(tree,c.edit_paths,version,self.A)
+            return engine.make_frame(c,spans,set(ids),witness,anchored=True,allow_span_read=False)
+        witness=engine._witness(verify.baseline(base,c,self.env,self.runner(states)),c)
+        size=frame(base,c,witness,0,("v0:s1","v0:s2")).prompt_bytes
+        self.assertLess(size,64800)
+        c=self.contract(intent=c.intent+"x"*(64800-size))
+        witness=engine._witness(verify.baseline(base,c,self.env,self.runner(states)),c)
+        self.assertEqual(frame(base,c,witness,0,("v0:s1","v0:s2")).prompt_bytes,64800)
+        verdict=verify.verify(base,partial,c,self.env,self.runner(states))
+        info=contrasts.report(verdict,c)
+        row=info["first_difference"]
+        witness=engine._obligation_signal({k:row[k] for k in ("id","kind","reason","expected","actual","text_difference") if k in row},info)
+        self.assertLessEqual(frame(partial,c,witness,1,("v1:s1",)).prompt_bytes,65536)
+        with self.assertRaisesRegex(model.ModelError,"input byte limit exceeded"):
+            frame(partial,c,witness,1,("v1:s1","v1:s2"))
+        limits=engine.Limits(calls=6,candidates=3,reads=1,tokens=300000,output=2500)
+        frames=[]
+        for enabled in (False,True):
+            script=self.simple_script(b0,a1[:-1].decode())
+            q=self.checked_run(base,c,self.runner(states),script,limits,retain_read_windows=enabled)
+            self.assertEqual((q["reason"],q["calls"]),("model_declined",3))
+            self.assertNotIn("patch",q)
+            frames.append(script.frames)
+        self.assertEqual(frames[0],frames[1])
+
+        # Combined boundary: B and a nondefault read-only R were both paid.
+        # A second equal-witness partial grows A; ordinary widening overlaps
+        # carry B while extra R makes the carried frame exceed the real cap.
+        # Exact fallback must restore the legacy B widening charge once,
+        # omit R, and reach the adapter only with the fitting legacy view.
+        from unittest.mock import patch
+        a2=b"format_value = 101 #"+b"x"*1800+b"\n"
+        note=b"#"+b"r"*1800+b"\n"
+        def with_note(tree):
+            return ws.Snapshot({**tree.files,self.R:ws.FileEntry(note,0o644)},tree.editable)
+        base,partial,partial2,final=map(with_note,(
+            self.tree(),self.tree(self.A1),self.tree(a2),self.tree(a2,self.B1)))
+        states=((base,("oldA","oldB","P")),(partial,("A","oldB","P")),
+                (partial2,("A","oldB","P")),(final,("A","B","P")))
+        def witness_for(tree,contract):
+            proof=contrasts.report(verify.verify(base,tree,contract,self.env,self.runner(states)),contract)
+            row=proof["first_difference"]
+            return engine._obligation_signal({k:row[k] for k in ("id","kind","reason","expected","actual","text_difference") if k in row},proof)
+        def widened_frame(tree,contract,version,visible,lookup):
+            spans=engine._spans(tree,contract.edit_paths,version,self.A)
+            return engine.make_frame(contract,spans,set(visible),witness_for(tree,contract),
+                                     anchored=True,allow_find=lookup,allow_span_read=False)
+        c=self.contract()
+        size=widened_frame(partial,c,1,("v1:s1","v1:s2","v1:s3"),True).prompt_bytes
+        self.assertLess(size,64800)
+        c=self.contract(intent=c.intent+"x"*(64800-size))
+        self.assertEqual(widened_frame(partial,c,1,("v1:s1","v1:s2","v1:s3"),True).prompt_bytes,64800)
+        self.assertEqual(witness_for(partial,c),witness_for(partial2,c))
+        # The whole carried view overflows; the legacy auto+ordinary widen
+        # frame is independently constructed as the exact desired fallback.
+        with self.assertRaisesRegex(model.ModelError,"input byte limit exceeded"):
+            widened_frame(partial2,c,2,("v2:s1","v2:s2","v2:s3"),True)
+        legacy=widened_frame(partial2,c,2,("v2:s1","v2:s2"),False)
+        self.assertLessEqual(legacy.prompt_bytes,65536)
+        def choose(frame,obj,n):
+            if n in (1,2):
+                return {"action":"read","span":self.key(obj,self.B if n==1 else self.R)}
+            if n==3:return self.edit(obj,self.A,"format_value = 0","format_value = 100")
+            if n==4:
+                assert self.body(obj,self.B)==self.B0 and self.body(obj,self.R)==note and frame.allow_find
+                return self.edit(obj,self.A,"format_value = 100",a2[:-1].decode())
+            assert n==5 and frame==legacy
+            assert self.body(obj,self.B)==self.B0 and self.body(obj,self.R) is None
+            assert not frame.allow_span_read and not frame.allow_find
+            return self.edit(obj,self.B,"parse_value = 0","parse_value = 1")
+        capacity=[];empty_key=af.empty_key
+        def observed(digest,shown,evidence,meter):
+            if digest==partial2.digest:capacity.append((set(shown),meter[2]))
+            return empty_key(digest,shown,evidence,meter)
+        script=self.script(choose)
+        with patch.object(af,"empty_key",side_effect=observed):
+            q=self.checked_run(base,c,self.runner(states),script,
+                engine.Limits(calls=6,candidates=3,reads=3,tokens=500000,output=3000),retain_read_windows=True)
+        self.assertEqual(capacity,[({"v2:s1","v2:s2","v2:s3"},1),({"v2:s1","v2:s2"},0)])
+        self.assertEqual((q["reason"],q["calls"],q["candidate"]),("fresh_patch_replay",5,final.digest))
+        self.assertEqual(len(script.charges),5)
+        self.assertEqual(script.frames[-1],legacy)
+
+    def test_paid_window_refused_same_revision_and_explicit_cli_opt_in(self):
+        from harness import cli
+        argv=["run","--repo","example","--contract","contract.json"]
+        self.assertFalse(cli._args(argv).retain_read_windows)
+        self.assertTrue(cli._args(argv+["--retain-read-windows"]).retain_read_windows)
+        base,partial,final=self.tree(),self.tree(self.A1),self.tree(self.A1,self.B1)
+        rejected=self.tree(b"format_value = 9\n")
+        c=self.contract()
+        states=((base,("oldA","oldB","P")),(rejected,("oldA","oldB","P")),(partial,("A","oldB","P")),(final,("A","B","P")))
+        def choose(frame,obj,n):
+            if n==1:return {"action":"read","span":self.key(obj,self.B)}
+            if n==2:return self.edit(obj,self.A,"format_value = 0","format_value = 9")
+            if n==3:
+                assert self.key(obj,self.B)=="v0:s2" and self.body(obj,self.B)==self.B0
+                assert obj["witness"]["action_feedback"]["previous_proposal_not_applied"] is True
+                return self.edit(obj,self.A,"format_value = 0","format_value = 100")
+            assert n==4 and self.key(obj,self.B)=="v1:s2" and self.body(obj,self.B)==self.B0
+            return self.edit(obj,self.B,"parse_value = 0","parse_value = 1")
+        from harness.syntax_feedback import SyntaxProblem
+        def syntax(current,candidate,contract):
+            if candidate.digest==rejected.digest:
+                return SyntaxProblem(self.A,1,1,"synthetic grammar refusal","synthetic")
+            return None
+        for kind in ("no-effect","syntax"):
+            with self.subTest(kind=kind):
+                runner=self.runner(states);script=self.script(choose)
+                options={"retain_no_effect":True} if kind=="no-effect" else {"syntax_inspector":syntax}
+                q=self.checked_run(base,c,runner,script,
+                    engine.Limits(reads=1,candidates=3,tokens=64000,output=512),retain_read_windows=True,**options)
+                self.assertEqual(q["reason"],"fresh_patch_replay")
+                if kind=="no-effect":
+                    self.assertEqual(q["attempts"][1]["retained_candidate"],base.digest)
+                else:
+                    self.assertEqual(q["attempts"][1]["rejected_candidate"],rejected.digest)
+                    self.assertNotIn(rejected.digest,{d for d,_ in runner.events})
+                self.assertEqual(q["candidate"],final.digest)
+        # Empty normal-stop on the actual selected new-revision frame:
+        # default no B -> decline; opt-in fresh B -> legitimate repair.
+        states=((base,("oldA","oldB","P")),(partial,("A","oldB","P")),(final,("A","B","P")))
+        for enabled in (False,True):
+            with self.subTest(empty_after_partial=enabled):
+                def empty_then_repair(frame,obj,n):
+                    if n==1:return {"action":"read","span":self.key(obj,self.B)}
+                    if n==2:return self.edit(obj,self.A,"format_value = 0","format_value = 100")
+                    assert not frame.allow_span_read and not frame.allow_find
+                    if n==3:return {"action":"propose","edits":[]}
+                    assert n==4
+                    hint=obj["witness"]["action_feedback"]["hint"]
+                    assert "nothing changed or tested" in hint and "current source read" not in hint and "literal lookup" not in hint
+                    if enabled:
+                        assert self.body(obj,self.B)==self.B0 and self.key(obj,self.B)=="v1:s2"
+                        return self.edit(obj,self.B,"parse_value = 0","parse_value = 1")
+                    assert self.body(obj,self.B) is None
+                    return {"action":"decline","reason":"B unavailable."}
+                q=self.checked_run(base,c,self.runner(states),self.script(empty_then_repair),
+                    engine.Limits(reads=1,tokens=64000,output=512),retain_read_windows=enabled)
+                self.assertEqual(q["calls"],4)
+                self.assertEqual(q["attempts"][2]["action"],af.EMPTY)
+                self.assertEqual(q["reason"],"fresh_patch_replay" if enabled else "model_declined")
+                if enabled:self.assertEqual(q["candidate"],final.digest)
+                else:self.assertNotIn("patch",q)
+        # Fully shown one-file current surface: find is genuinely available
+        # independently of span-read, for both old and opt-in loop defaults.
+        from harness.contract import Contract, Case
+        one=ws.Snapshot({self.A:base.files[self.A]},frozenset((self.A,)))
+        single=Contract.from_request("Correct formatting; keep existing output.",read_paths=(self.A,),edit_paths=(self.A,)).revise(cases=(
+            Case("format-change","change",("python",self.A),"request",stdin="format",stdout="A",exit_code=0),
+            Case("keep-existing","preserve",("python",self.A),"request",stdin="existing",stdout="P",exit_code=0)))
+        for enabled in (False,True):
+            with self.subTest(find_only_empty=enabled):
+                def empty_find(frame,obj,n):
+                    assert not frame.allow_span_read and frame.allow_find
+                    if n==1:return {"action":"propose","edits":[]}
+                    assert n==2
+                    hint=obj["witness"]["action_feedback"]["hint"]
+                    assert "Or use the offered literal lookup." in hint and "current source read" not in hint
+                    return {"action":"decline","reason":"Done."}
+                q=self.checked_run(one,single,self.runner(((one,("oldA","oldB","P")),)),self.script(empty_find),
+                    engine.Limits(reads=1),retain_read_windows=enabled)
+                self.assertEqual((q["reason"],q["calls"]),("model_declined",2))
+                self.assertNotIn("patch",q)
+        # Invalid opt-in type cannot reach any observation or adapter.
+        with self.assertRaisesRegex(ValueError,"invalid retain_read_windows"):
+            engine.run(base,c,self.env,self.runner(states),retain_read_windows="yes")

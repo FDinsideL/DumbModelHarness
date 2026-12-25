@@ -54,3 +54,28 @@ byte counts for separating disclosure metadata, not provider-token savings,
 whole-transport compression, inference cost, or task-success evidence.
 
 For a fully visible single-file anchored `--all` proposal (without numbered ranges), a proper nonempty LF-line-aligned owner replace interval may show its current UTF-8 bytes and local lines explicitly in the source header. The surrounding source remains readable context, not edit authority; an exact old anchor may quote unchanged context. Repair labels use the already validated current owner interval. This is presentation only: identifiers, anchor matching, owner-region enforcement and legacy modes are unchanged. It is not evidence of improved model success.
+
+## Reissue already-paid unchanged source (opt-in, metered run)
+
+For the live metered model loop only, a controller may opt in using
+`engine.run(..., retain_read_windows=True)` or `run --retain-read-windows`
+when the execution profile is qualified. The native execution hold above
+still applies; this flag does not enable a held runtime or a fallback.
+Default runs and stateless frame/propose/repair addressing are unchanged.
+
+After an admitted, known-failed candidate advances the current revision,
+reissue only a nondefault window already actually displayed and paid for
+by the existing read quota. Its current path, absolute bytes, exact contents,
+mode, editable flag, EOF and owner-region mapping must match; use the fresh
+current IDs. Changed/shifted windows, hidden metadata, search hits, the
+ordinary first-window display and prior discarded proposals do not create
+a carry grant. Actual scope and fresh final verification remain unchanged.
+
+An unchanged reissue does not open a new source window or charge a second
+read for it. All newly opened windows retain the ordinary read charges,
+and all current frame bytes (including reissued bytes) count toward the
+normal input/token budget. If the new reissue would exceed the existing
+frame byte cap, retain the exact legacy disclosure for that call before
+any tokenizer or model request; no retry after an uncertain request.
+There is no measured model-success, inference-cost or provider-token
+improvement claim from a scripted host test.
