@@ -682,5 +682,11 @@ def paired_budget(pairs, max_ratio, *, planned_pairs):
     # E.g., n=6 -> [min, max]. k counts how many order statistics can bound a tail.
     low, high = ratios[k - 1], ratios[n - k]
     verdict = "PASS" if high <= max_ratio else ("FAIL" if low > max_ratio else "UNKNOWN")
-    return {"verdict": verdict, "workload_median_ratio": statistics.median(ratios),
+    median = statistics.median(ratios)
+    if math.isinf(median):
+        # Positive finite ratios can overflow only in an even midpoint sum.
+        # Both middle values are then large enough to halve exactly. Leave
+        # ordinary and subnormal rounding on the existing median path.
+        median = ratios[n // 2 - 1] / 2 + ratios[n // 2] / 2
+    return {"verdict": verdict, "workload_median_ratio": median,
             "interval": [low, high], "max_ratio": max_ratio, "pairs": n}
