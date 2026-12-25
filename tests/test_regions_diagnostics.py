@@ -86,6 +86,8 @@ class RegionDiagnosticTests(unittest.TestCase):
         self.assertEqual(t.files["x.py"].data,raw)
         for lo,text in d.get("context",[]):
             self.assertEqual(raw[lo:lo+len(text.encode())],text.encode())
+        with self.subTest(context="identical excerpts, distinct hit positions"):
+            self.assertEqual(d["context"],[[0,raw.decode()]])
         # Later overlap reports the offending action, not earliest file coordinate.
         d=detail(t,s,shown,[change("v0:s1","aaa","yyy"),change("v0:s1","\naaa","?")])
         self.assertEqual((d["reason"],d["edit"]),("anchors_overlap",2))
@@ -126,6 +128,7 @@ class RegionDiagnosticTests(unittest.TestCase):
                 for pos,text in d["context"]:
                     part = text.encode()
                     self.assertEqual(s[key].old[pos:pos+len(part)],part)
+                self.assertEqual(d["context"],[[0,s[key].old[:len(row)+24].decode()]])
                 self.assertEqual((t.digest,t.files["x.py"].data),(before,raw))
 
     def test_multiline_heads_require_exact_physical_seams(self):
@@ -163,12 +166,53 @@ class RegionDiagnosticTests(unittest.TestCase):
         for start,text in d.get("context",[]):
             sub=text.encode()
             self.assertEqual(raw[start:start+len(sub)],sub)
+        def byte_map(rows):
+            covered={}
+            for start,text in rows:
+                for i,value in enumerate(text.encode(),start):
+                    self.assertEqual(covered.setdefault(i,value),value)
+            return covered
+        with self.subTest(context="multibyte overlapping source windows"):
+            previous=[[232,raw[232:288].decode()],[238,raw[238:291].decode()]]
+            self.assertEqual(d["at"],[264,267])
+            self.assertEqual(d["context"],[[232,raw[232:291].decode()]])
+            self.assertEqual(byte_map(d["context"]),byte_map(previous))
         many=b"a"*1589+b"\n"+(b"a"*1589+b"\n")*9
         t,s,shown=fixture(many)
         ss,v=regions.coalesce(s,shown,1,full_visibility=True)
         d=detail(t,ss,v,[change("v1:r1","aa","x")])
         self.assertEqual((d["count"],d["at"]),(15880,[0,1]))
         self.assertLessEqual(len(d.get("context",[])),2)
+        with self.subTest(context="repetitive overlapping source windows"):
+            previous=[[0,many[:24].decode()],[0,many[:25].decode()]]
+            self.assertEqual(d["context"],[[0,many[:25].decode()]])
+            self.assertEqual(byte_map(d["context"]),byte_map(previous))
+        # Touching and separated physical intervals remain separate; no gap
+        # is copied merely to make a compact diagnostic.
+        for offset in (56,108):
+            with self.subTest(context="disjoint",offset=offset):
+                raw=b"needle"+b"x"*(offset-6)+b"needle\n"
+                t,s,shown=fixture(raw)
+                d=detail(t,s,shown,[change("v0:s1","needle","x")])
+                self.assertEqual(d["at"],[0,offset])
+                self.assertEqual(d["context"],[[0,raw[:24].decode()],
+                                                 [offset-32,raw[offset-32:offset+24].decode()]])
+        # Defensive checks on the diagnostic presentation itself. A mismatch
+        # or invalid UTF-8 must not fabricate a contiguous source interval.
+        for contexts in ([[0,"abc"],[1,"XX"]], [[0,"é"],[1,"x"]],
+                         [[0,"abc"],[3,"def"]], [[0,"one"]], [[0,"\ud800"],[0,"x"]]):
+            with self.subTest(context="unchanged nonmergeable",rows=contexts):
+                d=anchors.AnchorError("anchor_ambiguous",1,context=contexts).detail
+                self.assertEqual(d["context"],contexts)
+        # The pre-existing cap prunes before coalescing: never bring back a
+        # snippet previously dropped, even if the two original intervals overlap.
+        retained=[0,"😀"*24]
+        for contexts,expected in (([retained,[4,"😀"*24]],[retained]),
+                                  ([[0,"😀"*55],[4,"😀"*55]],None)):
+            with self.subTest(context="prune before merge",kept=expected is not None):
+                d=anchors.AnchorError("anchor_ambiguous",1,span="v0:s1",count=2,at=(0,4),context=contexts).detail
+                self.assertEqual(d.get("context"),expected)
+                self.assertLessEqual(len(json.dumps(d,ensure_ascii=True,separators=(",",":"))),512)
 
 
     @unittest.skipUnless(workspace.capture_capability().available,"secure live capture unavailable")
