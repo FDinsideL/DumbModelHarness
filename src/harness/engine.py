@@ -299,7 +299,7 @@ def apply_wire(tree,contract,base_digest,spans,shown,edits,*,anchored,issued=Non
 
 def full_diff_paths(current, spans, shown, *, issued=None):
     """Grant only contiguous, fully displayed, byte-exact current writable files.
-    Numbered views omit exact separators, so they never grant unified edits. Neither
+    Numbered views are logical displays, not raw-file unified-diff grants. Neither
     evidence nor a preview can enlarge this set, even if their text happens to match.
     """
     blocked={v.path for v in (issued or {}).values()}
@@ -391,6 +391,7 @@ def make_frame(contract, spans, shown, evidence=None, *, anchored=False, proposa
                 begin=1+sum(1 for _ in le._lines(full.old[:s.start]))
                 end=begin+sum(1 for _ in le._lines(v.data))-1
                 name+=f"; complete-file rows {begin}..{end} respectively"
+            name += "; EOL="+",".join(f"{kind}:{count}" for kind,count in le.terminator_runs(le._lines(v.data)))
             display[key]=name+f"; span={key} view={v.id}\n"+le.render_view(v,include_path=False)
             continue
         if proposal_only and key not in shown:

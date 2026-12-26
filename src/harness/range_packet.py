@@ -28,7 +28,6 @@ _POLICY = (
     'for the selected rows. Read-only windows have no edit rights. No anchors, raw diff, '
     'prose, commands, new files or tests. This is a proposal, not a verified patch.'
 )
-_SEPARATORS = {b'\n':'LF', b'\r\n':'CRLF', b'\r':'CR', b'':'EOF'}
 
 def _hash(raw):
     return sha256(raw).hexdigest()
@@ -63,16 +62,6 @@ def _selected(data,first,last):
     _need(0<stop-start<=le.MAX_VIEW_BYTES,'window exceeds physical byte limit')
     return rows,start,stop
 
-def _runs(rows):
-    result=[]
-    for _,_,_,end in rows:
-        x=_SEPARATORS[end]
-        if result and result[-1][0]==x:
-            result[-1][1]+=1
-        else:
-            result.append([x,1])
-    return result
-
 def _render(base,current,contract,windows):
     owner_regions=_scope(base,current,contract)
     _need(type(windows) in (tuple,list) and 1<=len(windows)<=MAX_WINDOWS,'expected 1..16 explicit windows')
@@ -102,7 +91,7 @@ def _render(base,current,contract,windows):
             views[v.id]=v
         item=dict(path=p,first=first,last=last,start=start,stop=stop,bytes=len(raw),
                   sha256=_hash(raw),file_sha256=e.digest,mode=e.mode,writable=writable,
-                  view_id=v.id if v else None,terminators=_runs(rows))
+                  view_id=v.id if v else None,terminators=le.terminator_runs(rows))
         # Metadata and one exact logical body. Render all rows just once, no escaped
         # duplicate source and no claim these logical LF labels are verbatim file bytes.
         body=le.render_view(v) if v else '\n'.join(
