@@ -130,7 +130,7 @@ def render(base,current,contract,windows):
     """Render explicit complete physical rows, with no raw-diff or undisclosed grant."""
     return _render(base,current,contract,windows)[0]
 
-def submit(base,current,contract,windows,pin,action:str):
+def submit(base,current,contract,windows,pin,action:str,*,native_labels=False):
     """Redeclare the exact frame, then apply only its issued range IDs in memory."""
     frame,views=_render(base,current,contract,windows)
     _need(type(pin) is str and frame['frame_digest']==pin,'stale or mismatched sparse range frame digest')
@@ -142,7 +142,7 @@ def submit(base,current,contract,windows,pin,action:str):
     _need(bool(views),'no writable range views issued')
     # le.apply validates exact object shape, bounded separator-free UTF-8 replacement
     # contents, stale IDs, no-op individual edits, overlap and final-line invariants.
-    draft=le.apply(current,contract,base.digest,views,obj['edits'],original=base)
+    draft=le.apply(current,contract,base.digest,views,obj['edits'],native_labels=native_labels,original=base)
     _need(draft.digest not in (base.digest,current.digest),'unchanged or reverted candidate')
     ws.enforce_regions(base,draft,contract)
     patch=ws.patch(base,draft);local=ws.patch(current,draft)

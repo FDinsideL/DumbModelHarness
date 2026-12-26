@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from harness import cli, line_edits as le, workspace as w
+from harness import cli, line_edits as le, range_packet, workspace as w
 
 
 def sha(data):
@@ -395,6 +395,94 @@ class NativeSparseRangeTests(unittest.TestCase):
         self.deny(*self.propose(f,ok,windows=[('alpha.py',99,103),('guard.py',2,2)]))
         self.unchanged()
 
+        # Use the same full issued windows with narrower, explicit owner grants.
+        # Form guidance must not change which ranges, rows or bytes are admitted.
+        c=self.grant_rows([(p,*self.row_bounds(p,n,n),'replace') for p,n in
+                           [('alpha.py',101),('beta.py',301)]])
+        rc,f=self.frame();self.assertEqual(rc,0,f)
+        ok=self.legal(f)
+        edit=ok[0]
+        hints={
+            'view_field':'view requires the issued view= ID (r:...), not a span= ID',
+            'range_bounds':'first and last must be one-based inclusive integers, 1 <= first <= last <= 200',
+            'range_rows':'new_lines must be an array of 1..200 replacement lines',
+        }
+        invalid='invalid range or rows'
+        cases=[
+            ([dict(edit,view='NEVER_ECHO_SUBMITTED_TEXT')],invalid,'view_field',ValueError),
+            ([dict(edit,view=1)],invalid,'view_field',ValueError),
+            ([dict(edit,first=True)],invalid,'range_bounds',ValueError),
+            ([dict(edit,first=4,last=3)],invalid,'range_bounds',ValueError),
+            ([dict(edit,last=201)],invalid,'range_bounds',ValueError),
+            ([dict(edit,new_lines=[])],invalid,'range_rows',ValueError),
+            ([dict(edit,new_lines='NEVER_ECHO_SUBMITTED_TEXT')],invalid,'range_rows',ValueError),
+            ([dict(edit,new_lines=['']*201)],invalid,'range_rows',ValueError),
+            ([{k:v for k,v in edit.items() if k!='last'}],'use only view,first,last,new_lines',None,ValueError),
+            ([dict(edit,extra='NEVER_ECHO_SUBMITTED_TEXT')],'use only view,first,last,new_lines',None,ValueError),
+            *[([dict(edit,new_lines=[x])],'new_lines must contain UTF-8 line contents, no separators',None,ValueError)
+              for x in (1,'NEVER_ECHO_SUBMITTED_TEXT\nother','\r','\0')],
+            ([dict(edit,view='r:'+'0'*24)],'range view was not issued in this frame',None,ValueError),
+            ([dict(edit,last=6)],'range not contained in the issued view',None,ValueError),
+            ([dict(edit,first=1,last=1)],'owner_region_protected_bytes_changed',None,w.ScopeDenied),
+            ([edit,dict(edit,new_lines=['other'])],'overlapping range edits',None,ValueError),
+            ([dict(edit,new_lines=[self.physical['alpha.py'][100][0].decode()])],'range_no_change',None,ValueError),
+            ([], 'expected 1..16 range edits',None,ValueError),
+        ]
+        def action(edits):
+            return json.dumps({'action':'propose','edits':edits},ensure_ascii=False)
+        for index,(edits,reason,detail,legacy_type) in enumerate(cases):
+            with self.subTest(scoped_case=index):
+                with self.assertRaises(legacy_type) as legacy:
+                    range_packet.submit(self.base,self.base,c,self.windows,f['frame_digest'],action(edits))
+                self.assertIs(type(legacy.exception),legacy_type)
+                self.assertEqual(str(legacy.exception),reason)
+                out=self.root/('denied-'+str(index))
+                with patch.object(le,'apply',wraps=le.apply) as apply:
+                    rc,r=self.propose(f,edits,extra=('--out',str(out)))
+                apply.assert_called_once()
+                self.assertIs(apply.call_args.kwargs['native_labels'],True)
+                self.deny(rc,r)
+                expected=dict(schema=1,status='unverified',reason=reason,original_written=False)
+                if detail:
+                    expected['edit_diagnostic']=dict(reason=detail,hint=hints[detail],applied=False)
+                self.assertEqual(r,expected)
+                self.assertNotIn('NEVER_ECHO_SUBMITTED_TEXT',json.dumps(r))
+                self.assertFalse(out.exists())
+                self.unchanged()
+
+        # A stale frame and an oversized action still refuse before line application.
+        for opts,edits,reason in ((dict(digest='0'*64),ok,'stale or mismatched sparse range frame digest'),
+                                  ({},[dict(edit,new_lines=['x'*24000])],'bounded regular file required')):
+            with patch.object(le,'apply',wraps=le.apply) as apply:
+                rc,r=self.propose(f,edits,**opts)
+            apply.assert_not_called()
+            self.deny(rc,r)
+            self.assertEqual(r,dict(schema=1,status='unverified',reason=reason,original_written=False))
+            self.unchanged()
+
+        # A blank row is valid (not an empty replacement array). The CLI's
+        # successful artifact and exact receipt remain identical to the API.
+        edits=[dict(edit,new_lines=['']),ok[1]]
+        legacy=range_packet.submit(self.base,self.base,c,self.windows,f['frame_digest'],action(edits))
+        with patch.object(le,'apply',wraps=le.apply) as apply:
+            rc,r=self.propose(f,edits)
+        apply.assert_called_once()
+        self.assertIs(apply.call_args.kwargs['native_labels'],True)
+        self.assertEqual((rc,r['status'],r['reason'],r['observed_checks'],r['original_written']),
+                         (0,'unverified','diagnostic_proposal_only',0,False))
+        self.assertNotIn('edit_diagnostic',r)
+        self.assertEqual({k:r[k] for k in legacy},legacy)
+        changed=w.apply_patch(self.base,r['diagnostic_patch'])
+        for p,n,new in [('alpha.py',101,''),('beta.py',301,ok[1]['new_lines'][0])]:
+            a,b=self.row_bounds(p,n,n)
+            self.assertEqual(changed.files[p].data,self.contents[p][:a]+new.encode()+self.physical[p][n-1][1]+self.contents[p][b:])
+            self.assertEqual(changed.files[p].mode,self.modes[p])
+        self.assertEqual(changed.files['guard.py'],self.base.files['guard.py'])
+        inv=w.patch(changed,self.base)
+        self.assertEqual(sha(inv.encode()),r['inverse_sha256'])
+        self.assertEqual(w.apply_patch(changed,inv),self.base)
+        self.unchanged()
+
     def test_window_caps_scope_mode_and_measured_mode_exclusions(self):
         invalid=[
             [('ungranted.py',1,1)],
@@ -490,7 +578,7 @@ class NativeSparseRangeTests(unittest.TestCase):
         rc,r=self.cmd('propose',*flags,'--frame-digest',f['frame_digest'],'--base-digest',f['base'],
                       '--contract-digest',f['contract'],'--action',str(self.action))
         self.deny(rc,r)
-        self.assertIn('patch or inverse exceeds byte limit',r['reason'])
+        self.assertEqual(r,dict(schema=1,status='unverified',reason='canonical range patch or inverse exceeds byte limit',original_written=False))
         self.assertEqual(w.capture(repo,files,files),original)
 
     def test_serialized_frame_cap_counts_labels_and_terminators_not_only_raw_source(self):
