@@ -1,7 +1,9 @@
 """Transport-only tests: immutable synthetic source bytes, no project import or runtime."""
 from hashlib import sha1, sha256
+import json
 import unittest
-from harness import unified as u, workspace as w
+from unittest.mock import patch
+from harness import diff_packet, unified as u, workspace as w
 from harness.contract import Contract
 
 class NativeUnified(unittest.TestCase):
@@ -30,6 +32,58 @@ class NativeUnified(unittest.TestCase):
     def test_crlf_and_no_terminal_lf(self):
         self.setup('첫\r\nlast'.encode());r=self.diff('@@ -50,8 +50,7 @@\n 첫\r\n-last\n\\ No newline at end of file\n+끝\n\\ No newline at end of file'.encode());out,_,_=self.submit(r);self.assertEqual(out.files['a.py'].data,'첫\r\n끝'.encode())
         with self.assertRaises(ValueError):self.submit(self.diff(b'@@ -1 +1 @@\n-last\n+new\n'))
+
+        # The complete pre-optimization receipts (including malformed-header
+        # repair, LF transport and CRLF/EOF) are pinned for all three object
+        # relationships. Count generation and strict replay independently.
+        base=self.b
+        equal=w.Snapshot(dict(base.files),base.editable)
+        self.assertIsNot(equal,base);self.assertEqual(equal,base)
+        retained=w.Snapshot({**base.files,'b.py':w.FileEntry(b'X\ny\n',0o600)},base.editable)
+        local='--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,2 @@\n 첫\r\n-last\n\\ No newline at end of file\n+끝\n\\ No newline at end of file\n'
+        extra='--- a/b.py\n+++ b/b.py\n@@ -1,2 +1,2 @@\n-x\n+X\n y\n'
+        fresh_pin='3736f2d0fa808872ed96da8e38c2f25ab69f113eaaa941ff100e2b96f368c040'
+        fresh_report='4e501d514bd4819e86c1639132e925bf4fbe9d8fb2c9489e476ea9e084ec57f1'
+        fresh_receipt='9ac554f1b30acc954e2fe662ce5484b36b034d6b3e30c8c7ed785900a56c29e8'
+        def pin(value):
+            return sha256(json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()).hexdigest()
+        for name,cur,count,frame_pin,report_pin,receipt_pin,cumulative in (
+                ('fresh',base,2,fresh_pin,fresh_report,fresh_receipt,local),
+                ('equal-distinct',equal,3,fresh_pin,fresh_report,fresh_receipt,local),
+                ('retained',retained,4,'8a8cf28834414eb64c8b4af7e6d44eb58b6debd3ea61342c09ac5eb77d7e181e',
+                 '2f9301c122c4c765bddf4a8a786738bd74c5574ab5a937188d875344df697aaf',
+                 'ca0fbd6e845e0e6c6b5dc3d99402e4449044987b0041d3add47fc0087b54d872',local+extra)):
+            with self.subTest(snapshot=name):
+                frame=diff_packet.render(base,cur,self.c,['a.py'])
+                self.assertEqual(frame['frame_digest'],frame_pin)
+                with patch.object(w,'patch',wraps=w.patch) as generate,patch.object(w,'apply_patch',wraps=w.apply_patch) as replay:
+                    report=diff_packet.submit(base,cur,self.c,['a.py'],frame_pin,r)
+                self.assertEqual((generate.call_count,replay.call_count),(count,4))
+                self.assertEqual((pin(report),pin(report['hunk_receipt'])),(report_pin,receipt_pin))
+                self.assertEqual(report['diagnostic_patch'],cumulative)
+                candidate=generate.call_args_list[0].args[1]
+                self.assertEqual(candidate,w.Snapshot({**cur.files,'a.py':w.FileEntry('첫\r\n끝'.encode(),0o640)},cur.editable))
+                pairs=[(cur,candidate)]
+                if base is not cur:pairs.append((base,candidate))
+                pairs.append((candidate,cur))
+                if base.digest!=cur.digest:pairs.append((candidate,base))
+                for generated,(src,dst) in zip(generate.call_args_list,pairs):
+                    self.assertIs(generated.args[0],src);self.assertIs(generated.args[1],dst)
+                inverse=w.patch(candidate,cur);original_inverse=w.patch(candidate,base)
+                for checked,(src,body) in zip(replay.call_args_list,
+                        [(cur,local),(base,cumulative),(candidate,inverse),(candidate,original_inverse)]):
+                    self.assertIs(checked.args[0],src);self.assertEqual(checked.args[1],body)
+                self.assertEqual(w.apply_patch(base,cumulative),candidate)
+                self.assertEqual(w.apply_patch(candidate,original_inverse),base)
+                self.assertEqual(w.apply_patch(candidate,inverse),cur)
+                self.assertEqual(base.files['a.py'].data,'첫\r\nlast'.encode())
+                self.assertEqual(base.files['note'],w.FileEntry(b'read only\n',0o444))
+        with patch.object(w,'patch',wraps=w.patch) as generate,patch.object(w,'apply_patch',wraps=w.apply_patch) as replay:
+            with self.assertRaisesRegex(ValueError,'stale or mismatched full-file frame digest'):
+                diff_packet.submit(base,base,self.c,['a.py'],'0'*64,r)
+            with self.assertRaises(ValueError):
+                self.submit(r,grant=frozenset({'b.py'}))
+            self.assertEqual((generate.call_count,replay.call_count),(0,0))
     def test_at_cap_body_records_preserve_physical_bytes(self):
         # The LF delimiter is excluded from MAX_LINE; CR in CRLF is included.
         # Headerlike body text and multibyte contents still count as raw bytes.
