@@ -145,8 +145,8 @@ def submit(base,current,contract,windows,pin,action:str,*,native_labels=False):
     draft=le.apply(current,contract,base.digest,views,obj['edits'],native_labels=native_labels,original=base)
     _need(draft.digest not in (base.digest,current.digest),'unchanged or reverted candidate')
     ws.enforce_regions(base,draft,contract)
-    patch=ws.patch(base,draft);local=ws.patch(current,draft)
-    inverse=ws.patch(draft,base);local_inverse=ws.patch(draft,current)
+    patch=ws.patch(base,draft);local=patch if base is current else ws.patch(current,draft)
+    inverse=ws.patch(draft,base);local_inverse=inverse if base is current else ws.patch(draft,current)
     # The canonical diff may contain ordinary neighboring context that was not
     # disclosed. This is a controller/owner artifact, never a new visible grant.
     _need(all(len(x.encode('utf8'))<=MAX_ACTION for x in (patch,local,inverse,local_inverse)),
