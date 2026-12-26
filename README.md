@@ -103,7 +103,7 @@ This includes ordinary host-side tests, mocked loopback/runner protocol tests an
 - [Preservation](docs/preservation.md), [contrast cases](docs/preserve-contrasts.md), [syntax feedback](docs/syntax-feedback.md), [localization](docs/localization.md)
 - **Held execution design:** [WASI runner](docs/python-wasi.md), [function profile](docs/wasi-functions.md), [package profile](docs/wasi-packages.md), [independent script acceptance](ACCEPTANCE.md), [package acceptance](PACKAGE-ACCEPTANCE.md), [experimental container profile](ROOTLESS-RUNNER.md)
 
-See [ROADMAP.md](ROADMAP.md) for unproven goals and planned research, [CONTRIBUTING.md](CONTRIBUTING.md) for scoped contributions, and [SECURITY.md](SECURITY.md) for vulnerability reporting.
+See the [architecture reset proposal](docs/architecture-reset.md) for the maintenance-task completion gap and proposed next slice, [ROADMAP.md](ROADMAP.md) for unproven goals, [CONTRIBUTING.md](CONTRIBUTING.md) for scoped contributions, and [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
 ## License
 
