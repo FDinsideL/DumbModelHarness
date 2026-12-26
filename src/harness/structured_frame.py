@@ -18,6 +18,12 @@ _POLICY = (
 )
 
 
+_NUMBER_TEXT_NOTE = (
+    ' old_by_id is typed; old_number_text_by_id is exact numeric source text only when different. '
+    'Unlisted numbers match displayed encoding. Data, not expected output.'
+)
+
+
 def _encode(value):
     try:
         return json.dumps(value, separators=(",", ":"), sort_keys=True,
@@ -84,7 +90,7 @@ def _catalog(rules):
 
 
 def make_frame(intent: str, owners: dict, cases: list, rules: list[dict],
-               shapes: dict, *, byte_limit=65536) -> list[dict[str, str]]:
+               shapes: dict, *, byte_limit=65536, old_number_text_by_id=None) -> list[dict[str, str]]:
     """Compose from current host-validated inputs; never omit evidence to meet budget."""
     if (type(intent) is not str or not intent.strip() or type(owners) is not dict
             or type(cases) is not list or type(rules) is not list or not rules
@@ -93,6 +99,12 @@ def make_frame(intent: str, owners: dict, cases: list, rules: list[dict],
     catalog, old = _catalog(rules)
     if any(r["shape"] not in shapes for r in rules):
         raise ValueError("unknown target shape")
+    numbers = {} if old_number_text_by_id is None else old_number_text_by_id
+    if (type(numbers) is not dict or any(
+            ident not in old or type(old[ident]) not in (int, float)
+            or type(token) is not str or not token or not token.isascii()
+            or token == _encode(old[ident]) for ident, token in numbers.items())):
+        raise ValueError("invalid numeric source context")
     # Stable parts precede the changing old values so a provider can reuse an
     # exact prefix if supported. Every request nevertheless sends the whole view.
     used_shapes = {r["shape"] for r in rules}
@@ -100,8 +112,12 @@ def make_frame(intent: str, owners: dict, cases: list, rules: list[dict],
              _encode({"shapes": {name: shapes[name] for name in shapes if name in used_shapes}}),
              _encode({"targets": catalog})]
     if old:
-        lines.append(_encode({"old_by_id": old}))
+        current = {"old_by_id": old}
+        if numbers:
+            current["old_number_text_by_id"] = numbers
+        lines.append(_encode(current))
     content = "\n".join(lines)
-    if _bytes(_POLICY) + _bytes(content) > byte_limit:
+    policy = _POLICY + _NUMBER_TEXT_NOTE if numbers else _POLICY
+    if _bytes(policy) + _bytes(content) > byte_limit:
         raise ValueError("structured frame exceeds input byte limit")
-    return [{"role": "system", "content": _POLICY}, {"role": "user", "content": content}]
+    return [{"role": "system", "content": policy}, {"role": "user", "content": content}]

@@ -83,7 +83,7 @@ def parent_at(obj, steps):
     return obj
 
 
-def compile_policy(policy, base):
+def compile_policy(policy, base, *, frame_number_text=False):
     require(keys(policy, ("version","files","rules","shapes")) and type(policy["version"]) is int
             and policy["version"] == 1, "expected exact version-1 structured policy")
     formats, shapes, rows = policy["files"], policy["shapes"], policy["rules"]
@@ -94,7 +94,34 @@ def compile_policy(policy, base):
     for shape in shapes.values():
         validate_shape(shape)
     require(type(rows) is list and 1 <= len(rows) <= 128, "policy requires 1..128 rules")
-    sources = {p:codec.source_info(base.files[p].data, fmt) for p,fmt in formats.items()}
+    # Frame-only preselection is not policy validation. Keep the ordinary
+    # validation order and ignore malformed rows here; compile rejects them below.
+    requested = {}
+    if frame_number_text:
+        for row in rows:
+            if not keys(row, ("file","path","op","shape")):
+                continue
+            f, path, op, shape = (row[k] for k in ("file","path","op","shape"))
+            if not (type(f) is str and f in formats and op == "replace"
+                    and type(shape) is str and shape in shapes and type(path) is list
+                    and 1 <= len(path) <= 24):
+                continue
+            try:
+                if not all(map(bounded_key, path)):
+                    continue
+            except UnicodeError:
+                continue
+            if formats[f] == "toml" and not all(re.fullmatch(r"[A-Za-z0-9_-]+", k) for k in path):
+                continue
+            requested.setdefault(f, set()).add(tuple(path))
+    sources, source_numbers = {}, {}
+    for p,fmt in formats.items():
+        if p in requested:
+            tree, addressable, numbers = codec.source_info(base.files[p].data, fmt, numeric_paths=requested[p])
+            sources[p] = tree, addressable
+            source_numbers[p] = numbers
+        else:
+            sources[p] = codec.source_info(base.files[p].data, fmt)
     rules = []
     occupied = set()
     ancestors = set()
@@ -170,7 +197,16 @@ def compile_policy(policy, base):
             fixed[f].append((tuple(r["path"]), r["op"], value))
     for f, edits in fixed.items():
         codec.render(base.files[f].data, formats[f], edits)
-    return hashed(b"weak-harness-structured-policy-v1\0"+canonical), rules
+    digest = hashed(b"weak-harness-structured-policy-v1\0"+canonical)
+    if frame_number_text:
+        number_text = {}
+        for r in rules:
+            if r["op"] == "replace" and type(r["old"]) in (int, float):
+                token = source_numbers.get(r["file"], {}).get(tuple(r["path"]))
+                if token is not None:
+                    number_text[r["id"]] = token
+        return digest, rules, number_text
+    return digest, rules
 
 
 def prepare(base, policy, rules, values):
@@ -207,14 +243,18 @@ def request(kind, data, base, contract):
                 "original_written":False,"source_origin":"caller_supplied_bytes",
                 "host_tree_attested":False,"project_execution":False}
     policy=data.get("policy")
-    digest,rules=compile_policy(policy,base)
+    if kind == "frame":
+        digest,rules,number_text=compile_policy(policy,base,frame_number_text=True)
+    else:
+        digest,rules=compile_policy(policy,base)
     common={"schema":2,"status":"unverified","base":base.digest,"contract":contract.digest,
             "policy_digest":digest,"original_written":False,"observed_checks":0,"source_origin":"caller_supplied_bytes",
             "host_tree_attested":False,"project_execution":False}
     if kind=="frame":
         owners={s.id:s.text for s in contract.sources if s.origin=="owner" and s.text!=contract.intent}
         from .engine import _visible_cases
-        messages=make_frame(contract.intent,owners,_visible_cases(contract),rules,policy["shapes"])
+        messages=make_frame(contract.intent,owners,_visible_cases(contract),rules,policy["shapes"],
+                            old_number_text_by_id=number_text)
         return {**common,"reason":"structured_policy_frame","messages":messages}
     require((data.get("base_digest"),data.get("contract_digest"),data.get("policy_digest"))
             ==(base.digest,contract.digest,digest), "stale or missing base/contract/policy digest")

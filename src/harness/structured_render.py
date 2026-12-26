@@ -197,10 +197,28 @@ def decode(raw: bytes, fmt: str) -> dict:
     return _parse(raw,fmt)[1]
 
 
-def source_info(raw: bytes, fmt: str):
-    """Return parsed content and addressable object/table locations, in one pass."""
-    _, tree, _, groups = _parse(raw,fmt)
-    return tree, frozenset(groups)
+def source_info(raw: bytes, fmt: str, *, numeric_paths=None):
+    """Return content and addressable parents; optionally project selected numeric text."""
+    s, tree, spans, groups = _parse(raw,fmt)
+    addressable = frozenset(groups)
+    if numeric_paths is None:
+        return tree, addressable
+    numbers = {}
+    for path in numeric_paths:
+        if path[:-1] not in groups or path not in spans:
+            continue
+        value = tree
+        for key in path:
+            if type(value) is not dict or key not in value:
+                break
+            value = value[key]
+        else:
+            if type(value) in (int, float):
+                a,b = spans[path]
+                token = s[a:b]
+                if token != _dump(value):
+                    numbers[path] = token
+    return tree, addressable, numbers
 
 
 def _literal(v,fmt):

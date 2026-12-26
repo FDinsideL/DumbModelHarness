@@ -8,7 +8,8 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
-from harness import portable, workspace as ws
+from unittest import mock
+from harness import portable, structured_render as codec, workspace as ws
 
 ROOT=Path(__file__).resolve().parents[1]
 def packed(x):return json.dumps(x,ensure_ascii=True).encode("ascii")
@@ -75,7 +76,9 @@ class StructuredPolicyTests(unittest.TestCase):
             path=f"prefs.{fmt}"
             cases=[(b"false",False),(b"7",7),(br'"s\u0061me"',"same")]
             if fmt=="json":
-                cases+=[(b"null",None)]
+                cases+=[(b"null",None),(b"-0",0)]
+            else:
+                cases+=[(b"+7",7)]
             for literal,value in cases:
                 for shape in ([{"const":value},"null"] if value is None else [{"const":value}]):
                     with self.subTest(fmt=fmt,literal=literal,shape=shape):
@@ -291,6 +294,86 @@ class StructuredPolicyTests(unittest.TestCase):
             b["policy"]["rules"].append(dict(file="prefs.toml",path=["prefs","quota"],op="replace",shape="number"))
             edits=[{"id":"r1","value":True},{"id":"r2","value":42}]
             self.assert_toml_replay(b,edits,changed.replace(b'quota = 0xCA_FE',b'quota = 42'))
+
+        # Pair equal typed numbers with different valid spellings, selected
+        # only. Include multibyte preceding text and exact CRLF preservation.
+        variants=(
+            ("json",b"6.0",b"6e0",6.0,
+             '{\r\n  "메모": "보존", "prefs": {"active": '.encode(),
+             b', "keep": -0, "mark": false, "label": "123e4"}\r\n}\r\n',b"-0"),
+            ("toml",b"2048",b"2_048",2048,
+             '# 메모\r\n[prefs]\r\nactive = '.encode(),
+             b' # selected\r\nkeep = 0xCA_FE\r\nmark = false\r\nlabel = "123e4"\r\n',b"0xCA_FE"),
+        )
+        for fmt,canonical,alternate,typed,head,tail,unselected in variants:
+            path=f"prefs.{fmt}"
+            for literal in (canonical,alternate):
+                with self.subTest(fmt=fmt,number_text=literal):
+                    b=base(fmt)
+                    raw=head+literal+tail
+                    b["files"][path]={"base64":base64.b64encode(raw).decode(),"mode":0o640}
+                    b["files"]["reference.txt"]={"base64":base64.b64encode(b"READ_ONLY_SENTINEL").decode(),"mode":0o444}
+                    b["contract"]["scope"]["read_paths"].append("reference.txt")
+                    intent="Convert active to its exact numeric spelling, enable mark, update label, and add extra."
+                    b["contract"]["intent"]=b["contract"]["sources"][0]["text"]=intent
+                    p=b["policy"];p["shapes"].update(flag="string",toggle="boolean")
+                    p["rules"] += [dict(file=path,path=["prefs",key],op=op,shape=shape)
+                                   for key,op,shape in (("mark","replace","toggle"),("label","replace","flag"),
+                                                         ("extra","add","flag"))]
+                    with mock.patch.object(codec,"_parse",wraps=codec._parse) as parsed:
+                        f=run("frame",b)
+                    self.assertEqual(parsed.call_count,1)
+                    last=json.loads(f["messages"][1]["content"].split("\n")[-1])
+                    self.assertEqual(last["old_by_id"],{"r1":typed,"r2":False,"r3":"123e4"})
+                    self.assertNotIn(unselected.decode(),f["messages"][1]["content"])
+                    self.assertNotIn("READ_ONLY_SENTINEL",f["messages"][1]["content"])
+                    if literal==canonical:
+                        stock=f["messages"]
+                        self.assertNotIn("old_number_text_by_id",last)
+                        self.assertNotIn("old_number_text_by_id",stock[0]["content"])
+                    else:
+                        self.assertEqual(last["old_number_text_by_id"],{"r1":literal.decode()})
+                        self.assertEqual(f["messages"][1]["content"].rsplit("\n",1)[0],
+                                         stock[1]["content"].rsplit("\n",1)[0])
+                        self.assertEqual(last["old_by_id"],json.loads(stock[1]["content"].split("\n")[-1])["old_by_id"])
+                        self.assertEqual(sum(len(m["content"].encode()) for m in f["messages"])
+                                         -sum(len(m["content"].encode()) for m in stock),196+len(literal))
+                    # An actual value is still selected by the owner shape; no
+                    # presentation field is accepted in an action or receipt.
+                    b["policy"]["rules"]=p["rules"][:1]
+                    intent="Convert active to its exact numeric spelling as a string; preserve all other bytes."
+                    b["contract"]["intent"]=b["contract"]["sources"][0]["text"]=intent
+                    initial=snapshot(b);d=bound(b)
+                    r=run("propose",{**d,"action":action(literal.decode()),"include_rollback":True})
+                    candidate=ws.apply_patch(initial,r["diagnostic_patch"])
+                    self.assertEqual(candidate.files[path],ws.FileEntry(head+packed(literal.decode())+tail,0o640))
+                    self.assertEqual(candidate.files["reference.txt"],initial.files["reference.txt"])
+                    self.assertEqual(ws.apply_patch(candidate,r["rollback_patch"]),initial)
+                    self.assertEqual(snapshot(b),initial)
+                    receipt=r["policy_receipt"]
+                    self.assertEqual(receipt["changes"],[dict(id="r1",file=path,path=["prefs","active"],op="replace")])
+                    self.assertNotIn("old_number_text_by_id",receipt)
+                    self.assertEqual(run("inspect",{**d,"patch":r["diagnostic_patch"]})["policy_receipt"],receipt)
+                    self.assertEqual((r["status"],r["observed_checks"],r["original_written"]),("unverified",0,False))
+                    for wrong in (action(typed), {"action":"propose","edits":[{"id":"r1","value":literal.decode(),
+                                                                               "old_number_text_by_id":literal.decode()}]}):
+                        with self.assertRaises(ValueError):run("propose",{**d,"action":wrong})
+
+        # Do not clip a genuine long spelling or alter the existing frame cap.
+        b=base();b["policy"]["shapes"]["flag"]="string"
+        raw=b'{"prefs":{"active":1.'+b'0'*66000+b'}}'
+        b["files"]["prefs.json"]["base64"]=base64.b64encode(raw).decode()
+        with self.assertRaisesRegex(ValueError,"structured frame exceeds input byte limit"):
+            run("frame",b)
+        # Malformed candidate paths still go through the unchanged normal policy
+        # validation, not through a second source grammar or new authority.
+        b=base();row=b["policy"]["rules"][0]
+        for updates in ({"file":"missing.json"},{"file":[]},{"shape":"missing"},
+                        {"path":["prefs",None]},{"path":["prefs","\ud800"]},
+                        {"path":["prefs"]*25},{"path":["prefs","active","child"]},
+                        {"op":"add"}):
+            with self.subTest(preselection=repr(updates)),self.assertRaises(ValueError):
+                run("frame",{**b,"policy":{**b["policy"],"rules":[{**row,**updates}]}})
 
     def test_infeasible_toml_contract_refused_before_model_frame(self):
         b=base("toml");b["files"]["prefs.toml"]["base64"]=base64.b64encode(b"[a.b]\nx=1\n").decode()
