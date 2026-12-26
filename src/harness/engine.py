@@ -643,6 +643,7 @@ def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=
     if adapter is None:
         return _answer("unverified", "no_explicit_model_adapter", base, contract, env)
     current = base
+    retained_failure = None
     retained_review, no_effect_at = reference, None
     tested = {base.digest}
     version = 0
@@ -805,6 +806,11 @@ def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=
                 feedback = None
                 continue
             if kind == "decline":
+                if retained_failure is not None:
+                    pin = current.digest
+                    if retained_failure.get("binding") == {**dict(reference.binding),"candidate":pin}:
+                        return finish("no_verified_patch","model_declined",detail=a["reason"],
+                                      retained_candidate=pin,verification=retained_failure)
                 return finish("no_verified_patch","model_declined",detail=a["reason"])
             if kind == "read":
                 key = a["span"]
@@ -906,6 +912,9 @@ def run(base, contract, env, runner, adapter=None, limits=Limits(), *, anchored=
                                             next_catalog,owner_regions,candidate_regions)
             paid=set()
         current, version, shown = candidate, version+1, set()
+        # Retain only the already serialized known failure that was promoted.
+        # A discarded proposal or baseline is not the current candidate's proof.
+        retained_failure = info if failed and info.get("status")=="no_verified_patch" and info.get("verdict")=="FAIL" else None
         if retain_no_effect:
             retained_review, no_effect_at = verdict, None
         if witnesses[fingerprint] >= 2:
