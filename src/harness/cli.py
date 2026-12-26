@@ -14,7 +14,7 @@ import time
 from . import __version__, anchors, engine, workspace
 from .artifacts import publish as _output
 from .contract import load_contract
-from .model import LocalAdapter
+from .model import LocalAdapter, NativeEditError
 from .verify import UnavailableRunner, RunUnavailable
 from . import execution, delivery, preservation
 
@@ -375,7 +375,15 @@ def main(argv=None):
             else:
                 if args.base_digest!=base.digest or args.contract_digest!=contract.digest:
                     raise ValueError("stale base or contract identifier")
-                payload=range_packet.submit(base,current,contract,selected,args.frame_digest,_regular_text(args.action,24000))
+                try:
+                    payload=range_packet.submit(base,current,contract,selected,args.frame_digest,
+                                                _regular_text(args.action,24000),native_labels=True)
+                except NativeEditError as exc:
+                    if type(exc) is not NativeEditError or exc.detail["reason"] not in ("view_field","range_bounds","range_rows"):
+                        raise  # Other native labels have the existing legacy reason text.
+                    _emit({"schema":1,"status":"unverified","reason":"invalid range or rows",
+                           "original_written":False,"edit_diagnostic":exc.detail})
+                    return 3
                 result=engine._answer("unverified","diagnostic_proposal_only",base,contract,"not_executed",observed_checks=0,**payload)
         elif args.command in ("diff-frame","import-diff"):
             from . import diff_packet

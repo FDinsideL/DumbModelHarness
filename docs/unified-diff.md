@@ -103,6 +103,12 @@ labels. An empty string (`""`) represents a blank row; an empty array (`[]`)
 and zero-width insertion are not supported. Change row count only where the
 original separators make that unambiguous.
 
+On malformed view IDs, relative index fields or replacement array shape, the
+sparse CLI may include an optional `edit_diagnostic` in its exit-3 unverified
+report, with a fixed reason (`view_field`, `range_bounds`, or `range_rows`),
+hint, and `applied: false`. The report's existing `reason` remains
+`invalid range or rows`; this is format guidance, not edit authority.
+
 To add a line next to an existing row, select just that row (`first=last`).
 For example, if the view shows `2|    count = 1`, use
 `"new_lines":["    count = 1","    total = count"]` to add the second line
