@@ -12,7 +12,7 @@ Our goal is to make a smaller coding model's changes trustworthy within explicit
 
 ## Maintenance-first research track
 
-Prioritize bounded changes to existing code over greenfield work. Before adding another model-facing capability, use the [maintenance-first evaluation protocol](docs/maintenance-evaluation.md) to register eligible tasks, measure paired small-model outcomes and classify failures. This is a testable direction, not a claim of frontier-model equivalence.
+Prioritize bounded changes to existing code over greenfield work. The [architecture reset proposal](docs/architecture-reset.md) identifies the missing pre-enrollment intake denominator and the held delivery path, and separates static model attempts from measured verification without bypassing the execution hold. Use the [maintenance-first evaluation protocol](docs/maintenance-evaluation.md) for all prospectively enrolled tasks, and also count incoming requests before eligibility and the human effort to make them admissible. Do not add another edit protocol before establishing where task attempts actually fail. This is a testable direction, not a claim of frontier-model equivalence.
 
 ## Evidence-driven development
 
