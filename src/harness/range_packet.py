@@ -66,6 +66,7 @@ def _render(base,current,contract,windows):
     owner_regions=_scope(base,current,contract)
     _need(type(windows) in (tuple,list) and 1<=len(windows)<=MAX_WINDOWS,'expected 1..16 explicit windows')
     items=[];views={};sections=[];intervals={};total=0
+    base_pin=None
     for row in windows:
         _need(type(row) in (tuple,list) and len(row)==3,'expected path, first, last')
         p,first,last=row
@@ -85,7 +86,13 @@ def _render(base,current,contract,windows):
         if owner_regions:
             path_regions=[r for r in owner_regions if r['path']==p]
             writable=writable and any(not (stop < r['current_start'] or start > r['current_stop']) for r in path_regions)
-        v=le.issue(current,contract,base.digest,p,start,stop) if writable else None
+        v=None
+        if writable:
+            # The validated base is immutable for this render. Hash lazily
+            # to preserve the original no-writable and invalid-window paths.
+            if base_pin is None:
+                base_pin=base.digest
+            v=le.issue(current,contract,base_pin,p,start,stop)
         if v:
             _need(v.id not in views and v.data==raw,'ambiguous issued view')
             views[v.id]=v
@@ -113,7 +120,7 @@ def _render(base,current,contract,windows):
     messages=[{'role':'system','content':_POLICY},{'role':'user','content':request}]
     cost=sum(len(x['content'].encode('utf8')) for x in messages)
     _need(cost<=MAX_FRAME,'complete range frame exceeds byte limit')
-    binding={'schema':'sparse-range-frame-v1','base':base.digest,'current':current.digest,
+    binding={'schema':'sparse-range-frame-v1','base':base_pin,'current':current.digest,
              'contract':contract.digest,'windows':items,'messages':messages}
     frame={'frame_digest':_hash(_canonical(binding)),'messages':messages,'windows':items,
            'source_bytes':total,'prompt_bytes':cost,'view_ids':list(views)}
