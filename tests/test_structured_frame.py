@@ -130,6 +130,30 @@ class StructuredFrame(unittest.TestCase):
             make_frame(intent, owners, cases, rules+[target(3, ["large"], shape="spare")], registry)
         self.assertEqual((rules, registry, owners, cases), prior)
 
+        # Numeric source text is a separate, optional, counted presentation fact.
+        rows = [target(1, ["n"], old=6.0), target(2, ["flag"], old=False),
+                target(3, ["new"]), target(4, ["canonical"], old=9)]
+        args = ("intent", {}, [], rows, {"text": "string"})
+        plain = make_frame(*args)
+        self.assertEqual(make_frame(*args, old_number_text_by_id={}), plain)
+        projected = make_frame(*args, old_number_text_by_id={"r1":"6e0"})
+        self.assertEqual(inspect_frame(projected), inspect_frame(plain))
+        last = json.loads(projected[1]["content"].split("\n")[-1])
+        self.assertEqual(last, {"old_by_id":{"r1":6.0,"r2":False,"r4":9},
+                                "old_number_text_by_id":{"r1":"6e0"}})
+        self.assertEqual(projected[1]["content"].rsplit("\n",1)[0],
+                         plain[1]["content"].rsplit("\n",1)[0])
+        self.assertNotIn("old_number_text_by_id",plain[0]["content"])
+        size = sum(len(m["content"].encode()) for m in projected)
+        self.assertEqual(size-sum(len(m["content"].encode()) for m in plain),199)
+        self.assertEqual(make_frame(*args, old_number_text_by_id={"r1":"6e0"}, byte_limit=size),projected)
+        with self.assertRaisesRegex(ValueError,"byte limit"):
+            make_frame(*args, old_number_text_by_id={"r1":"6e0"}, byte_limit=size-1)
+        for bad in ([], {"r99":"6e0"}, {"r2":"0"}, {"r3":"1"}, {"r4":"9"},
+                    {"r1":6.0}, {"r1":""}, {"r1":"6.0"}, {"r1":"\ud800"}):
+            with self.subTest(number_context=repr(bad)), self.assertRaisesRegex(ValueError,"numeric source context"):
+                make_frame(*args, old_number_text_by_id=bad)
+
     def test_malformed_or_ambiguous_rules_fail(self):
         good = target(1, ["a"])
         for rules in ([good, good], [dict(good, op="replace")], [dict(good, old=None)],
