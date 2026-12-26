@@ -195,6 +195,49 @@ class WholeContractRegionTests(unittest.TestCase):
                                                                new_lines=['  "keep": false'])]})
             self.assertEqual(base.files,files)
 
+        # The nonempty array contains one string per physical row, including
+        # blank rows. Deletion can retain a compatible adjacent row; the
+        # whole array cannot be empty and the owner region still binds bytes.
+        target,guide="fixture.txt","reference.txt"
+        raw=b"before\r\nobsolete\r\nkeep\r\nafter\r\n"
+        files={target:ws.FileEntry(raw,0o640),guide:ws.FileEntry(b"reference\n",0o444)}
+        base=ws.Snapshot(files,frozenset({target}))
+        start=raw.index(b"obsolete");stop=start+len(b"obsolete\r\n")
+        windows=[(target,1,4),(guide,1,1)]
+        for operation,last,rows,expected in (
+                ("replace",2,["first","","second"],b"before\r\nfirst\r\n\r\nsecond\r\nkeep\r\nafter\r\n"),
+                ("replace",2,[""],b"before\r\n\r\nkeep\r\nafter\r\n"),
+                ("delete",3,["keep"],b"before\r\nkeep\r\nafter\r\n")):
+            with self.subTest(operation=operation,rows=rows):
+                doc=json.loads(Contract.from_request(
+                    "Replace or remove only the obsolete fixture row as selected.",
+                    read_paths=[target,guide],edit_paths=[target]).canonical_json())
+                doc["scope"]["edit_regions"]=[grant(path=target,raw=raw,start=start,stop=stop,
+                                                  operation=operation,mode=0o640)]
+                c=Contract.from_dict(doc)
+                f=range_packet.render(base,base,c,windows)
+                selected,=f["view_ids"]
+                def submit(replacement):
+                    wire=json.dumps({"action":"propose","edits":[dict(view=selected,first=2,last=last,
+                                                                      new_lines=replacement)]})
+                    return range_packet.submit(base,base,c,windows,f["frame_digest"],wire)
+                proposed=submit(rows)
+                candidate=ws.apply_patch(base,proposed["diagnostic_patch"])
+                self.assertEqual(candidate.files,{**files,target:ws.FileEntry(expected,0o640)})
+                inverse=ws.patch(candidate,base)
+                self.assertEqual(sha256(inverse.encode()).hexdigest(),proposed["inverse_sha256"])
+                self.assertEqual(ws.apply_patch(candidate,inverse),base)
+                self.assertEqual((proposed["range_receipt"]["observed_checks"],proposed["range_receipt"]["original_written"]),(0,False))
+                for separator in ("\n","\r","\r\n","\0"):
+                    with self.subTest(separator=repr(separator)),self.assertRaisesRegex(ValueError,"line contents"):
+                        submit(["first"+separator+"second"])
+                with self.assertRaisesRegex(ValueError,"invalid range or rows"):
+                    submit([])
+                if operation=="delete":
+                    with self.assertRaises(ws.ScopeDenied):
+                        submit(["changed adjacent row"])
+                self.assertEqual(base.files,files)
+
     def test_portable_and_structured_fail_closed(self):
         bundle={"schema":1,"contract":json.loads(self.c.canonical_json()),"files":{F:{"base64":base64.b64encode(RAW).decode(),"mode":0o644}}}
         with self.assertRaises(ws.ScopeDenied):

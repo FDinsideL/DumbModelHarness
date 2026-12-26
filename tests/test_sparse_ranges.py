@@ -168,8 +168,9 @@ class NativeSparseRangeTests(unittest.TestCase):
             'sources':[{'id':'owner','origin':'owner','text':intent}]}))
         rc,f=self.frame();self.assertEqual(rc,0,f)
         policy=f['messages'][0]['content']; source=f['messages'][1]['content']
-        self.assertIn('put its exact text last in new_lines',policy)
-        self.assertIn('to add after it, put its exact text first',policy)
+        self.assertIn('To insert, set first=last; keep the exact row first to add after, or last to add before.',policy)
+        self.assertIn('For deletion, include and keep an adjacent row when compatible.',policy)
+        self.assertIn('a nonempty array, one string per physical row ("" for blank); no CR/LF/NUL or N| labels.',policy)
         # Each writable window's third relative row; copy from the actual issued display.
         edits=[]
         for v,before in zip(f['view_ids'],(True,False)):

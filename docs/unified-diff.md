@@ -95,9 +95,13 @@ old views are not edit grants. Read-only windows are context, never writable IDs
 The selected complete row contents and their exact physical terminators are
 recorded; the numbers and line-ending metadata themselves are not file content.
 Only the existing range replacement action is accepted (not raw diffs or arbitrary
-shell commands). Edits require a nonempty complete block and nonempty replacement
-rows; pure deletion/zero-width insertion is not supported by this action. Change
-row count only where the original separators make that unambiguous.
+shell commands). Select at least one complete row. `new_lines` must be a
+nonempty array of strings, one per replacement physical row: use `["first","second"]`
+rather than `["first\nsecond"]`, because the escaped newline decodes to a
+separator inside one string. No CR, LF or NUL within an entry, and no copied row
+labels. An empty string (`""`) represents a blank row; an empty array (`[]`)
+and zero-width insertion are not supported. Change row count only where the
+original separators make that unambiguous.
 
 To add a line next to an existing row, select just that row (`first=last`).
 For example, if the view shows `2|    count = 1`, use
@@ -105,6 +109,10 @@ For example, if the view shows `2|    count = 1`, use
 **after** it. To add a comment **before** it instead, use
 `"new_lines":["    # Starting value","    count = 1"]`. Copy the original
 text including whitespace, but not `2|`. Omitting the original replaces it.
+To remove rows without an empty array, select them together with an adjacent
+retained row and keep that row's exact text in `new_lines`. This is possible only
+when the existing view, owner-approved change, separators and EOF permit it.
+Otherwise use another supported edit form; no additional edit authority is granted.
 
 There are at most 16 non-overlapping windows, 8 KiB/200 rows per window,
 32 KiB of displayed source and 64 KiB of rendered messages **per frame**.
