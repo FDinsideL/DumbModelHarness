@@ -729,6 +729,109 @@ class RetainedReadWindowTests(unittest.TestCase):
         self.assertEqual((q["reason"],q["calls"]),("model_declined",3))
         self.assertEqual([a["action"] for a in script.actions],["find","propose","decline"])
         self.assertNotIn("patch",q)
+
+        # The controller already measured the accepted failed revision.
+        # An ordinary decline reports that exact existing proof, not the
+        # baseline or a more recent discarded proposal.
+        from unittest.mock import patch
+        from harness import contrasts, verify, delivery
+        from harness.syntax_feedback import SyntaxProblem
+        c2=c.revise(preserve_contrasts=(("format","keep-existing"),))
+        partial_same=self.tree(b"format_value = 101\n")
+        partial_new=self.tree(b"format_value = 102\n")
+        no_change=self.tree(b"format_value = 9\n")
+        unknown=self.tree(b"format_value = 103\n")
+        outcomes=((base,("oldA","oldB","P")),(partial,("A","oldB","P")),
+                  (partial_same,("A","oldB","P")),(partial_new,("A","other missing","P")),
+                  (no_change,("oldA","oldB","P")))
+        decline={"action":"decline","reason":"No further supported change."}
+        reasons=("model_declined","budget_exhausted","required_check_unknown")
+        for label,actions,mode,measured,kept,reason in (
+                ("initial",(None,),"normal",(),None,reasons[0]),
+                ("simple",(100,None),"normal",(partial,),partial,reasons[0]),
+                ("discard-base",(9,None),"no-effect",(no_change,),None,reasons[0]),
+                ("discard-syntax",(100,101,None),"syntax",(partial,),partial,reasons[0]),
+                ("discard-effect",(100,101,None),"no-effect",(partial,partial_same),partial,reasons[0]),
+                ("replace-proof",(100,102,None),"normal",(partial,partial_new),partial_new,reasons[0]),
+                ("wrong-pin",(100,None),"wrong-pin",(partial,),None,reasons[0]),
+                ("missing-pin",(100,None),"missing-pin",(partial,),None,reasons[0]),
+                ("wrong-status",(100,None),"wrong-status",(partial,),None,reasons[0]),
+                ("budget",(100,),"budget",(partial,),None,reasons[1]),
+                ("unknown",(100,103),"normal",(partial,unknown),None,reasons[2])):
+            with self.subTest(decline_proof=label):
+                runner=self.runner(outcomes)
+                def choose_decline(frame,obj,n):
+                    value=actions[n-1]
+                    if value is None:
+                        if kept is not None:
+                            self.assertEqual(self.body(obj,self.A),kept.files[self.A].data)
+                        return decline
+                    return self.edit(obj,self.A,self.body(obj,self.A).decode().rstrip("\n"),
+                                     f"format_value = {value}")
+                script=self.script(choose_decline)
+                reports=[];make_report=contrasts.report
+                def record(v,owner):
+                    proof=make_report(v,owner)
+                    # Simulate a mismatched serialized report only; do not
+                    # change the actual trusted Verification or evaluation.
+                    if v.status=="no_verified_patch":
+                        if mode=="wrong-pin":proof["binding"]["candidate"]=base.digest
+                        if mode=="missing-pin":del proof["binding"]
+                        if mode=="wrong-status":proof["status"]="unverified"
+                    reports.append(proof)
+                    return proof
+                def inspect(current,candidate,owner):
+                    if candidate==partial_same:
+                        return SyntaxProblem(self.A,1,1,"synthetic grammar refusal","synthetic")
+                    return None
+                options={"retain_no_effect":True} if mode=="no-effect" else {"syntax_inspector":inspect} if mode=="syntax" else {}
+                bounded=engine.Limits(calls=6,candidates=1 if mode=="budget" else 3,reads=0,
+                                      tokens=64000,output=512)
+                with patch.object(contrasts,"report",side_effect=record) as report_calls,patch.object(
+                        verify,"verify",wraps=verify.verify) as verified:
+                    q=self.checked_run(base,c2,runner,script,bounded,**options)
+                self.assertEqual((q["reason"],q["calls"]),(reason,len(actions)))
+                self.assertEqual(q["status"],"unverified" if reason==reasons[2] else "no_verified_patch")
+                self.assertEqual(len(script.actions),len(actions))
+                self.assertEqual(verified.call_count,len(measured))
+                self.assertEqual(report_calls.call_count,1+len(measured))
+                self.assertEqual(reports[0]["binding"]["candidate"],base.digest)
+                self.assertEqual(reports[0]["status"],"needs_change")
+                self.assertEqual([v.args[1].digest for v in verified.call_args_list],[t.digest for t in measured])
+                for case in c2.cases:
+                    self.assertEqual(runner.events.count((base.digest,case.id)),2*(1+len(measured)))
+                    for tree in measured:
+                        self.assertEqual(runner.events.count((tree.digest,case.id)),1 if tree==unknown else 2)
+                self.assertEqual({d for d,_ in runner.events},{base.digest,*[t.digest for t in measured]})
+                self.assertFalse({"patch","diagnostic_patch","candidate"}&q.keys())
+                if reason==reasons[0]:
+                    self.assertEqual(q["detail"],decline["reason"])
+                if kept is not None:
+                    proof=reports[1+[t.digest for t in measured].index(kept.digest)]
+                    self.assertIs(q["verification"],proof)
+                    self.assertEqual(q["retained_candidate"],kept.digest)
+                    self.assertEqual(proof["binding"],dict(verify._binding(base,kept,c2,self.env)))
+                    self.assertEqual((proof["status"],proof["verdict"]),("no_verified_patch","FAIL"))
+                    self.assertEqual([(r["id"],r["verdict"]) for r in proof["cases"]],
+                                     [("format-change","PASS"),("parse-change","FAIL"),("keep-existing","PASS")])
+                    self.assertEqual(proof["coverage"]["preserve_contrasts"],
+                                     [{"source_id":"format","case_id":"keep-existing",
+                                       "original_state":"pass","candidate_state":"pass"}])
+                    self.assertEqual(proof["evidence_id"],verify._hash({k:v for k,v in proof.items() if k!="evidence_id"}))
+                    self.assertEqual(delivery.validate_delivery(q,base,c2,self.env),q)
+                else:
+                    self.assertNotIn("retained_candidate",q)
+                    if reason==reasons[2]:
+                        self.assertIs(q["verification"],reports[-1]) # existing UNKNOWN stop
+                        self.assertEqual(q["verification"]["binding"]["candidate"],unknown.digest)
+                    else:self.assertNotIn("verification",q)
+                if mode=="syntax":
+                    self.assertEqual(q["attempts"][1]["rejected_candidate"],partial_same.digest)
+                if mode=="no-effect":
+                    rejected=0 if label=="discard-base" else 1
+                    self.assertTrue(q["attempts"][rejected]["no_observed_effect"])
+                    self.assertEqual(q["attempts"][rejected]["retained_candidate"],
+                                     base.digest if label=="discard-base" else partial.digest)
         # Retained source is a new exact view, not a valid old ID. Without
         # actual disclosure even the fresh ID is not an authorized edit.
         fresh=engine._spans(partial,c.edit_paths,1,self.A)
