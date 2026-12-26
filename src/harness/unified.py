@@ -190,7 +190,7 @@ def propose(base, current, contract, wire: bytes, *, expected_current: str, allo
     candidate = ws.Snapshot(entries, current.editable); cid = candidate.digest
     ws.enforce_regions(base,candidate,contract)
     _need(cid not in (base_id,current_id), 'unchanged or reverted candidate')
-    local = ws.patch(current,candidate); cumulative = ws.patch(base,candidate); inverse = ws.patch(candidate,current)
+    local = ws.patch(current,candidate); cumulative = local if base is current else ws.patch(base,candidate); inverse = ws.patch(candidate,current)
     original_inverse = inverse if base_id==current_id else ws.patch(candidate,base)
     _need(ws.apply_patch(current,local).digest == cid and ws.apply_patch(base,cumulative).digest == cid and
           ws.apply_patch(candidate,inverse).digest == current_id and ws.apply_patch(candidate,original_inverse).digest == base_id, 'native replay mismatch')
