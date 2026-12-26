@@ -285,7 +285,7 @@ class ProposalCatalogTests(unittest.TestCase):
         keep,ca,cb=d["cases"]
         declarations=(
             [keep],[],[keep,ca],[keep,ca,{**cb,"required":False}],
-            [keep,ca,{**cb,"argv":["python",guide,"other"]}],[ca,keep,cb],
+            [keep,ca,{**cb,"argv":["python",guide,"other"]}],
         )
         for cases in declarations:
             ct=Contract.from_dict({**d,"cases":cases})
@@ -320,6 +320,122 @@ class ProposalCatalogTests(unittest.TestCase):
                 self.assertEqual(r,frame(b,bc,["v0:s1"]))
                 with self.assertRaisesRegex(model.ModelError,"input byte limit"):
                     frame(b,bc,["v0:s2","v0:s3"])
+
+        # An already-writable default completes both required direct change
+        # targets and their one distinct required read-only guide, independent
+        # of case order, using exactly the ordinary explicit read surface.
+        for cases in ([ca,keep,cb],[ca,cb,keep],[cb,keep,ca],[cb,ca,keep]):
+            ct=Contract.from_dict({**d,"cases":cases})
+            first=cases[0]["argv"][1]
+            spans,shown=engine.external_view(b,ct.edit_paths,first,(),0,anchored=True)
+            self.assertEqual(shown,{"v0:s1"})
+            targets=[k for k,s in spans.items() if s.write]
+            guide_key,=(k for k,s in spans.items() if not s.write)
+            old,new="DEFAULT_PROTOCOL = 1","DEFAULT_PROTOCOL = 2"
+            for anchored,numbered in ((True,False),(False,False),(True,True)):
+                with self.subTest(first=first,order=[x["id"] for x in cases],anchored=anchored,numbered=numbered):
+                    opts=dict(proposal_only=True,anchored=anchored,line_ranges=numbered)
+                    f=engine.diagnostic(b,ct,(),**opts)
+                    self.assertEqual(f,engine.diagnostic(b,ct,["v0:s2","v0:s3"],**opts))
+                    self.assertEqual(f["shown"],["v0:s1","v0:s2","v0:s3"])
+                    self.assertEqual(engine.diagnostic(b,ct,["v0:s2"],**opts)["shown"],["v0:s1","v0:s2"])
+                    if numbered:
+                        views=[line_edits.issue(b,ct,b.digest,spans[k].path,0,len(spans[k].old)) for k in targets]
+                        self.assertEqual(set(f["line_view_ids"]),{v.id for v in views})
+                        edits=[dict(view=v.id,first=2,last=2,new_lines=[new]) for v in views]
+                    elif anchored:
+                        edits=[anchor(k,old,new) for k in targets]
+                    else:
+                        edits=[dict(span=k,replacement=spans[k].old.decode().replace(old,new)) for k in targets]
+                    submit=dict(action=json.dumps(dict(action="propose",edits=edits)),expected_base=b.digest,expected_contract=ct.digest)
+                    proposed=engine.diagnostic(b,ct,(),**opts,**submit)
+                    self.assertEqual(proposed,engine.diagnostic(b,ct,["v0:s2","v0:s3"],**opts,**submit))
+                    self.assertEqual((proposed["status"],proposed["observed_checks"],proposed["original_written"]),("unverified",0,False))
+                    after=ws.apply_patch(b,proposed["diagnostic_patch"])
+                    expected=ws.Snapshot({p:ws.FileEntry(e.data.replace(old.encode(),new.encode()),e.mode) if p in b.editable else e
+                                          for p,e in b.files.items()},b.editable)
+                    self.assertEqual(after,expected)
+                    self.assertEqual(after.files[guide],b.files[guide])
+                    self.assertEqual(ws.apply_patch(after,ws.patch(after,b)),b)
+            with self.assertRaisesRegex(anchors.AnchorError,"span_not_issued"):
+                action(b,ct,[anchor(guide_key,"LEGACY_PROTOCOL = 1","LEGACY_PROTOCOL = 2")])
+        # The new branch is opt-in to a complete match and cannot infer a
+        # guide from optional cases or from other captured read-only files.
+        order=[ca,keep,cb]
+        ct=Contract.from_dict({**d,"cases":order})
+        self.assertEqual(frame(b,ct,all_spans=True)["shown"],["v0:s1","v0:s2","v0:s3"])
+        self.assertEqual(engine.diagnostic(b,ct,(),anchored=True)["shown"],["v0:s1"])
+        self.assertEqual(frame(b,ct,observation={"id":ca["id"]},symbol_leads=False),
+                         frame(b,ct,["v0:s1"],observation={"id":ca["id"]},symbol_leads=False))
+        for cases in ([ca,cb],[ca,{**keep,"required":False},cb],
+                      [ca,{**keep,"argv":["python",client,"preserve"]},cb]):
+            target_only=Contract.from_dict({**d,"cases":cases})
+            self.assertEqual(frame(b,target_only),frame(b,target_only,["v0:s3"]))
+            self.assertEqual(frame(b,target_only)["shown"],["v0:s1","v0:s3"])
+        same_guide=Contract.from_dict({**d,"cases":order+[{**keep,"id":"keep-other","argv":["python",guide,"other"]}]})
+        self.assertEqual(frame(b,same_guide),frame(b,same_guide,["v0:s2","v0:s3"]))
+        extra="d_reference.py"
+        extra_base=ws.Snapshot({**b.files,extra:ws.FileEntry(b"# other reference\n",0o444)},b.editable)
+        extra_doc={**d,"scope":{**d["scope"],"read_paths":[*d["scope"]["read_paths"],extra]}}
+        extra_case={**keep,"id":"keep-other","argv":["python",extra]}
+        for required in (False,True):
+            two_guides=Contract.from_dict({**extra_doc,"cases":order+[{**extra_case,"required":required}]})
+            reads=["v0:s1"] if required else ["v0:s2","v0:s3"]
+            self.assertEqual(frame(extra_base,two_guides),frame(extra_base,two_guides,reads))
+        uncoupled=Contract.from_dict({**d,"cases":[ca,keep,{**cb,"required":False}]})
+        self.assertEqual(frame(b,uncoupled),frame(b,uncoupled,["v0:s1"]))
+        # Whole-file grants are accepted; partial grants, incomplete selected
+        # targets/guides, and duplicate geometry do not add any automatic read.
+        full=Contract.from_dict({**d,"cases":order,"scope":{**d["scope"],"edit_regions":regions}})
+        self.assertEqual(frame(b,full),frame(b,full,["v0:s2","v0:s3"]))
+        narrowed=Contract.from_dict({**d,"cases":order,"scope":{**d["scope"],"edit_regions":partial}})
+        self.assertEqual(frame(b,narrowed),frame(b,narrowed,["v0:s1"]))
+        for path in (guide,server):
+            for raw in (b"",b"\xff",b"# binary\0\n",b"#"+b"x"*1598+b"\n# tail\n",
+                        b"#"+b"x"*4100+b"\n# tail\n"):
+                with self.subTest(incomplete=path,bytes=len(raw)):
+                    bad=ws.Snapshot({**b.files,path:ws.FileEntry(raw,b.files[path].mode)},b.editable)
+                    self.assertEqual(frame(bad,ct),frame(bad,ct,["v0:s1"]))
+        partial_first=ws.Snapshot({**b.files,client:ws.FileEntry(b"#"+b"x"*1598+b"\n"+b.files[client].data,b.files[client].mode)},b.editable)
+        self.assertEqual(frame(partial_first,ct),frame(partial_first,ct,["v0:s1"]))
+        spans,shown=engine.external_view(b,ct.edit_paths,client,(),0,anchored=True)
+        with patch.object(engine,"external_view",return_value=({**spans,"v0:s4":spans["v0:s3"]},shown)):
+            self.assertEqual(frame(b,ct)["shown"],["v0:s1"])
+        one,one_doc=required_entry_fixture(single=True)
+        one_ct=Contract.from_dict({**one_doc,"cases":one_doc["cases"][::-1]})
+        self.assertEqual(frame(one,one_ct),frame(one,one_ct,["v0:s1"]))
+        case_free=ws.Snapshot({p:b.files[p] for p in b.editable},b.editable)
+        no_cases=Contract.from_request("Only the current explicit grants.",read_paths=sorted(b.editable),edit_paths=sorted(b.editable))
+        self.assertEqual(frame(case_free,no_cases),frame(case_free,no_cases,["v0:s1"]))
+        # Charge the exact complete cover, not a target-only partial fallback.
+        short=Contract.from_dict({**json.loads(sc.canonical_json()),"cases":order})
+        both_reads=["v0:s2","v0:s3"]
+        count=65536-sum(len(m["content"].encode()) for m in frame(b,short,both_reads)["messages"])+1
+        def bounded(n):
+            intent="x"*n
+            return Contract.from_dict({**json.loads(short.canonical_json()),"intent":intent,
+                                       "sources":[{"id":"request","origin":"owner","text":intent}]})
+        exact=bounded(count)
+        self.assertEqual(frame(b,exact),frame(b,exact,both_reads))
+        self.assertEqual(sum(len(m["content"].encode()) for m in frame(b,exact)["messages"]),65536)
+        excess=bounded(count+1)
+        self.assertEqual(frame(b,excess),frame(b,excess,["v0:s1"]))
+        with self.assertRaisesRegex(model.ModelError,"input byte limit"):
+            frame(b,excess,both_reads)
+        one_count=65536-sum(len(m["content"].encode()) for m in frame(b,short,["v0:s1"])["messages"])+1
+        too_large=bounded(one_count+1)
+        for reads in ((),["v0:s1"]):
+            with self.assertRaisesRegex(model.ModelError,"input byte limit"):
+                frame(b,too_large,reads)
+        # Do not reinterpret any other rendering error as optional context.
+        class OtherModelError(model.ModelError):
+            pass
+        for exc in (model.ModelError("other frame error"),
+                    OtherModelError("input byte limit exceeded; narrow the view, not the contract")):
+            with patch.object(engine,"make_frame",side_effect=exc) as mocked:
+                with self.assertRaises(type(exc)):
+                    frame(b,ct)
+                self.assertEqual(mocked.call_count,1)
 
     def test_scope_and_numbered_crlf_stay_exact(self):
         b,c=fixture(3,5,b'\r\n',True)

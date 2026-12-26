@@ -53,9 +53,19 @@ replacement. A missing or partial target (or a frame that would exceed the
 existing cap) keeps the prior default selection; there is no partial automatic
 selection. The selected frame and proposal are identical to repeating the
 corresponding existing explicit reads. No case grants edit permission, no test
-runs, and the additional displayed bytes count normally. Explicit reads,
-already-writable initial views, case-free selection and repair/live behavior
-stay unchanged.
+runs, and the additional displayed bytes count normally.
+
+If the first view is already writable, the same initial proposal may complete
+exactly two authorized full targets when the required change entry paths match
+both. It also includes a distinct read-only entry path named by a required
+preservation case, if there is exactly one such path and it is a complete
+captured span. If there is none, only the two targets are considered. Optional
+cases do not select extra context. Both targets and any required guide must fit
+the existing two extra reads and exact frame cap together; an ambiguous,
+unsupported, missing or partial target or guide retains the exact prior default.
+Declared byte-region grants must authorize full-file replacement of both
+targets. Explicit reads, other default selections, case-free selection and
+observed/repair/live behavior stay unchanged.
 
 The unchanged 65,536-byte frame cap counts model message content, **not** the
 entire controller JSON. In a neutral 600-span control with 1,600 source bytes
