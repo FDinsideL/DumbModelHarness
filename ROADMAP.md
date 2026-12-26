@@ -10,6 +10,10 @@ Our goal is to make a smaller coding model's changes trustworthy within explicit
 - Independently qualify a patched runtime before enabling native execution. Preserve the current hold and never use host execution as fallback.
 - Improve static portability and test it on supported platforms, including newline and Unicode handling.
 
+## Maintenance-first research track
+
+Prioritize bounded changes to existing code over greenfield work. Before adding another model-facing capability, use the [maintenance-first evaluation protocol](docs/maintenance-evaluation.md) to register eligible tasks, measure paired small-model outcomes and classify failures. This is a testable direction, not a claim of frontier-model equivalence.
+
 ## Evidence-driven development
 
 - Select harder real-world tasks prospectively, with distinct issue families and reproducible references.
