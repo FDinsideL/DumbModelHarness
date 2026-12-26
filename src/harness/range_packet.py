@@ -25,8 +25,8 @@ _POLICY = (
     'to add after it, put its exact text first. Supply at least one line without '
     'separators or N| labels. Existing line terminators and end '
     'of file are preserved. A line-count change requires one unambiguous observed separator '
-    'for the selected rows. Read-only windows have no edit rights. No anchors, raw diff, '
-    'prose, commands, new files or tests. This is a proposal, not a verified patch.'
+    'for the selected rows. Read-only windows have no edit rights. No anchors/diffs, '
+    'prose, commands, new files or test runs. This is a proposal, not a verified patch.'
 )
 
 def _hash(raw):

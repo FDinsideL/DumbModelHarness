@@ -294,9 +294,9 @@ class StaticPublicCaseProjection(unittest.TestCase):
     PREFIX='Declared public cases (expected behavior; not observations): '
     LEGACY={
         'none.fresh.diff': ('e6b16296ac03d8a1e69ec037e035f2c52271219558c50c0937a52eab194a77b0','77ac8ea561f1dea252aa9330cd6093c6faa80c3aa048360fc6368d301b99392f',1150,40,[]),
-        'none.fresh.sparse': ('1d58a80a20c1c719326c72202275c477baae185bfa53d448901c74c1f284849a','6251673fe2d895bd6c139fea0b045f481439cb7bc5bcfa7a3db87a4fa2e25282',2230,56,['r:eac6de32360eef415de4fab4']),
+        'none.fresh.sparse': ('5be14fba4797e482dcd92f5ef8a7a8b197a8d5f5ac6ca8e9680252a45b782409','6251673fe2d895bd6c139fea0b045f481439cb7bc5bcfa7a3db87a4fa2e25282',2230,56,['r:eac6de32360eef415de4fab4']),
         'none.retained.diff': ('8ec25852b994cdca86b1f3dc3a571f64fcf10a2425e79416a60a7622b68b991f','72c31a3580d8949e529f0968108b67e7a2f86fd1f5f64a11d16dd275fd4a9cfc',1151,41,[]),
-        'none.retained.sparse': ('a8d6e0069de73bcbe3ec4f9b8c0b197c395a07f56dd273736a6b4e63fe55c74a','0d7000a59980701e7c1dece4e9725becf60401b86f287db466e4971d9a09f3ac',2231,57,['r:3cba7e179fb018f36e2ae2a4']),
+        'none.retained.sparse': ('74be06b213a5dde01a7edbb97bc8fd8e22301654aaa5608b7a3842fd879667f3','0d7000a59980701e7c1dece4e9725becf60401b86f287db466e4971d9a09f3ac',2231,57,['r:3cba7e179fb018f36e2ae2a4']),
         'want2.fresh.diff': ('8b2c5388cefc6902fc6f05106f3d7c1ea08dc6021c68491d2c2aab3e6161536f','77ac8ea561f1dea252aa9330cd6093c6faa80c3aa048360fc6368d301b99392f',1150,40,[]),
         'want2.fresh.sparse': ('a88354f112fde0df3519d4b4e7748fff4b4be515cdd35ab7b75eab7f7a10e4c7','3c1a123f5c6402707983fe6da5eac9d62f0493a3de8391acb5f33ec500420db8',2230,56,['r:e544fa4171d4d90fac32d176']),
         'want2.retained.diff': ('55745e2204be35c5a3baeadf239136596a2878d921dcd7d425e7044219f85f39','72c31a3580d8949e529f0968108b67e7a2f86fd1f5f64a11d16dd275fd4a9cfc',1151,41,[]),
