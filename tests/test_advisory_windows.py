@@ -270,13 +270,64 @@ class Advice(unittest.TestCase):
         self.assertEqual(find_context(s, 'needle', remaining=300, radius=0),
                          (expected, len(expected.encode('utf-8'))))
         self.assertEqual(find_context(s, 'needle', remaining=8, radius=0), ('', 0))
-        # Content equal to the allowance is not definitely oversized. Label cost
-        # alone does not alter the established first-six selection.
+        # Preserve first-six selection when a primary hit is shown. If label cost
+        # defeats all six, show the first later whole row that actually fits.
         raw = (b'needle ' + b'x' * 293 + b'\r\n') * 6 + b'needle tiny'
         s, _ = fixture({'a.txt': raw})
-        expected = f'Exact literal: 0/7 matching lines shown; context radius 0. {prefix}'
+        expected = (f'Exact literal: 1/7 matching lines shown; context radius 0. {prefix}\n'
+                    '[FILE a.txt]\n7: needle tiny')
         self.assertEqual(find_context(s, 'needle', remaining=300, radius=0),
                          (expected, len(expected.encode('utf-8'))))
+        big = b'needle ' + b'x' * 293 + b'\n'
+        for raw, total, row in ((big*6+b'needle first\nneedle z\n', 8, 7),
+                                (b'needle first\n'+big*5+b'needle z\n', 7, 1)):
+            s, _ = fixture({'a.txt': raw})
+            expected = (f'Exact literal: 1/{total} matching lines shown; context radius 2. {prefix}\n'
+                        f'[FILE a.txt]\n{row}: needle first')
+            self.assertEqual(find_context(s, 'needle', remaining=300),
+                             (expected, len(expected.encode('utf-8'))))
+        # Retain the full scan's skipped-file count even if the fallback stops
+        # before reaching that malformed file, and charge exact Unicode bytes.
+        header = (f'Exact literal: 1/7 matching lines shown; context radius 2. {prefix}\n'
+                  'Incomplete search: skipped 1 invalid UTF-8 file(s).')
+        expected = header+'\n[FILE m.txt]\n1: needle 한'
+        cap = len(expected.encode('utf-8'))
+        bodies = {'a.txt': (b'needle '+b'x'*(cap-8)+b'\n')*6,
+                  'm.txt': 'needle 한'.encode('utf-8'), 'z.txt': b'\xff'}
+        s, _ = fixture(bodies)
+        before = s.digest
+        self.assertEqual(find_context(s, 'needle', remaining=cap),(expected, cap))
+        empty = header.replace('1/7','0/7',1)
+        self.assertEqual(find_context(s,'needle',remaining=cap-1),
+                         (empty,len(empty.encode('utf-8'))))
+        self.assertEqual(s.digest,before)
+        self.assertEqual({p:e.data for p,e in s.files.items()},bodies)
+        # Context neighbors on both sides are available, but adjacent matching
+        # rows never become context-only duplicates or clipped rows.
+        # Resume at the exact CRLF boundary across an EOF-unterminated suffix.
+        raw = big.replace(b'\n',b'\r\n')*6+b'before\r\nneedle tiny\r\nafter'
+        s, _ = fixture({'a.txt': raw})
+        expected = (f'Exact literal: 1/7 matching lines shown; context radius 2. {prefix}\n'
+                    '[FILE a.txt]\n7: before\n8: needle tiny\n9: after')
+        self.assertEqual(find_context(s,'needle',remaining=300,radius=2),
+                         (expected,len(expected.encode('utf-8'))))
+        # A lone-CR boundary, or a final unterminated sixth row, must not
+        # transfer context or invent a row when the next file supplies the hit.
+        for separator in (b'\r', b'\r\n'):
+            first_file = (big[:-1]+separator)*5+big[:-1]
+            s, _ = fixture({'a.txt':first_file,'z.txt':b'needle tiny'})
+            expected = (f'Exact literal: 1/7 matching lines shown; context radius 2. {prefix}\n'
+                        '[FILE z.txt]\n1: needle tiny')
+            self.assertEqual(find_context(s,'needle',remaining=300,radius=2),
+                             (expected,len(expected.encode('utf-8'))))
+        raw = big*6+b'before\nneedle tiny\nafter\n'+big
+        s, _ = fixture({'a.txt': raw})
+        for radius, shown_rows in ((0, '8: needle tiny'),
+                                   (2, '7: before\n8: needle tiny\n9: after')):
+            expected = (f'Exact literal: 1/8 matching lines shown; context radius {radius}. {prefix}\n'
+                        '[FILE a.txt]\n'+shown_rows)
+            self.assertEqual(find_context(s,'needle',remaining=300,radius=radius),
+                             (expected,len(expected.encode('utf-8'))))
 
     def test_advisory_keeps_large_rows_independent_of_text_allowance(self):
         row = b'needle ' + b'x' * 5000 + b'\n'

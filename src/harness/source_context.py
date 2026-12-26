@@ -35,6 +35,7 @@ def _scan(snapshot,literal,path,radius,*,display_allowance=None):
         display_allowance = min(MAX_BYTES, display_allowance)
     table, matching, shortlist = {}, set(), []
     total_matches = oversize_hits = skipped = 0
+    last_seed_match_count = 0
     for p in ([path] if path is not None else sorted(snapshot.files)):
         raw = snapshot.files[p].data
         try:
@@ -58,6 +59,7 @@ def _scan(snapshot,literal,path,radius,*,display_allowance=None):
                         z-a <= le.MAX_VIEW_BYTES if display_allowance is None
                         else b-a <= display_allowance):
                     shortlist.append(pair)
+                    last_seed_match_count = total_matches
                     through = i+radius
                     for k,v in past:
                         table[k]=v
@@ -65,19 +67,64 @@ def _scan(snapshot,literal,path,radius,*,display_allowance=None):
                 table[pair]=row
             past.append((pair,row))
     matching.update(k for k,v in table.items() if v[3])
-    return table,matching,shortlist,total_matches,oversize_hits,skipped
+    return table,matching,shortlist,total_matches,oversize_hits,skipped,total_matches>last_seed_match_count
+
+
+def _fallback_context(snapshot,literal,path,radius,room,after,primary):
+    """First later hit that fits as a whole singleton; search only the suffix.
+
+    The first full scan already established counts and complete header cost.
+    No counts from this optional search are used in the returned report.
+    """
+    last_path,last_row = after
+    for p in ([path] if path is not None else sorted(snapshot.files)):
+        if p < last_path:
+            continue
+        raw = snapshot.files[p].data
+        past = deque(maxlen=radius)
+        offset,first = 0,0
+        if p == last_path:
+            # This file was already validated; seed its last primary context.
+            offset,first = primary[after][2],last_row+1
+            for j in range(max(0,first-radius),first):
+                past.append(((p,j),primary[p,j]))
+        else:
+            try:
+                raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+        label = len(f"\n[FILE {p}]\n".encode("utf-8"))
+        seed,rows = None,{}
+        for i,(a,b,z,_) in enumerate(le._lines(raw[offset:]),first):
+            line = raw[offset+a:offset+b].decode("utf-8")
+            pair = (p,i)
+            row = (line,offset+a,offset+z,literal in line)
+            if seed is not None:
+                rows[pair]=row
+            elif row[3] and label+len(str(i+1))+2+b-a<=room:
+                seed=pair
+                rows=dict(past)
+                rows[pair]=row
+            else:
+                past.append((pair,row))
+            if seed is not None and i>=seed[1]+radius:
+                break
+        if seed is not None:
+            return rows,{k for k,v in rows.items() if v[3]},seed
+    return {},set(),None
 
 
 def find_context(snapshot, literal, *, remaining, path=None, radius=2):
     """Return (display text, UTF-8 bytes charged), including all labels and line numbers.
 
-    Match lines once, by sorted path then line. Prefer hits to context, then nearest
-    lines. Never clip source: if a complete line cannot fit, it is not displayed.
+    Match by sorted path then line. Prefer hits to context, then nearest lines.
+    Only retry selection when all six primary hits fail to fit and a later hit exists.
+    Never clip source: if a complete line cannot fit, it is not displayed.
     A small budget can yield no matches displayed (or zero bytes). No disk access.
     """
     _validate(snapshot,literal,remaining,path,radius)
     cap = min(MAX_BYTES, remaining)
-    table,matching,shortlist,total_matches,_,skipped = _scan(
+    table,matching,shortlist,total_matches,_,skipped,has_later = _scan(
         snapshot,literal,path,radius,display_allowance=cap)
 
     def render(rows):
@@ -104,6 +151,13 @@ def find_context(snapshot, literal, *, remaining, path=None, radius=2):
     for pair in shortlist:
         admit(pair)
     seeds = [pair for pair in shortlist if pair in shown]
+    if not shown and len(shortlist)==MAX_HITS and has_later and initial[1]<cap:
+        table,matching,pair = _fallback_context(snapshot,literal,path,radius,
+            cap-initial[1],shortlist[-1],table)
+        if pair is not None:
+            admit(pair)
+            if pair in shown:
+                seeds = [pair]
     for distance in range(1, radius + 1):
         for p, i in seeds:
             for offset in (-distance, distance):
@@ -131,7 +185,7 @@ def suggest_windows(snapshot,contract,literal,*,remaining=MAX_BYTES,path=None,ra
     regions={r["path"]:(r["current_start"],r["current_stop"]) for r in
              enforce_regions(snapshot if original is None else original,snapshot,contract)}
     cap=min(MAX_BYTES,remaining)
-    table,matching,shortlist,total,oversize,skipped=_scan(snapshot,literal,path,radius)
+    table,matching,shortlist,total,oversize,skipped,_=_scan(snapshot,literal,path,radius)
     supported={}
     for p,_ in shortlist:
         if p not in supported:
