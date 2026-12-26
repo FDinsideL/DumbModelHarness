@@ -369,13 +369,21 @@ def make_frame(contract, spans, shown, evidence=None, *, anchored=False, proposa
             raise ValueError("inconsistent complete view rendering")
     owner_label=(_owner_full_label(contract,spans,shown,owner_regions)
                  if owner_full_label and anchored and proposal_only and not issued and complete_alias is None else None)
+    grants_by_path = {r["path"]: r for r in owner_regions}
     for key, s in spans.items():
         if owner_label is not None:
             name=f"{s.path} bytes {s.start}:{s.stop}; "+owner_label
         else:
-            name = f"{s.path} bytes {s.start}:{s.stop}; " + ("editable" if s.write else "read-only")
+            access = "editable" if s.write else "read-only"
             if owner_regions and s.write:
-                name += "; changes limited to owner_edit_regions, never entire span by default"
+                grant = grants_by_path.get(s.path)
+                # Presentation only: keep issued IDs and boundary-touching spans.
+                if (grant is not None and s.start <= grant["current_stop"]
+                        and grant["current_start"] <= s.stop):
+                    access += "; changes limited to owner_edit_regions, never entire span by default"
+                else:
+                    access = "read-only context; outside owner_edit_regions; no editable bytes in this span"
+            name = f"{s.path} bytes {s.start}:{s.stop}; " + access
         if anchored and s.write:
             name += "; EOF" if s.eof else "; final separator protected"
         v=projected.get((s.path,s.start,s.stop))

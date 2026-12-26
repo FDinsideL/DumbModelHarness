@@ -67,13 +67,14 @@ def with_repeated_path(make):
 
 
 class ProposalCatalogTests(unittest.TestCase):
-    def _assert_path_only(self,current,legacy,spans,views):
+    def _assert_path_only(self,current,legacy,spans,views,*,context_span=None):
         self.assertEqual({k:v for k,v in current.items() if k!='messages'},
                          {k:v for k,v in legacy.items() if k!='messages'})
         self.assertEqual(current['messages'][0],legacy['messages'][0])
         old=legacy['messages'][1]['content'].encode()
         rebuilt=old
         expected=0
+        seen_context=False
         for v in views.values():
             key,=(k for k,s in spans.items() if (s.path,s.start,s.stop)==(v.path,v.start,v.stop))
             prefix=f'[SOURCE DATA "{key}"; '.encode()
@@ -87,13 +88,18 @@ class ProposalCatalogTests(unittest.TestCase):
             original=f'; span={key} view={v.id}\n[{v.id} {v.path} relative lines; N| is display only]'.encode()
             compact=f'; span={key} view={v.id}\n[{v.id} relative lines; N| is display only]'.encode()
             self.assertEqual(body.count(original),1)
-            self.assertIn(f'{v.path} bytes {v.start}:{v.stop}; editable'.encode(),body)
+            access='editable'
+            if key==context_span:
+                seen_context=True
+                access='read-only context; outside owner_edit_regions; no editable bytes in this span'
+            self.assertIn(f'{v.path} bytes {v.start}:{v.stop}; {access}'.encode(),body)
             self.assertIn(line_edits.render_view(v).encode(),body)
             new_body=body.replace(original,compact,1)
             self.assertEqual(old_size-len(new_body),len(v.path.encode())+1)
             new_size=str(len(new_body)).encode()
             expected+=len(v.path.encode())+1+size_end-size_at-len(new_size)
             rebuilt=rebuilt[:size_at]+new_size+delim+new_body+rebuilt[body_at+old_size:]
+        self.assertTrue(context_span is None or seen_context)
         self.assertEqual(current['messages'][1]['content'].encode(),rebuilt)
         self.assertEqual(len(old)-len(rebuilt),expected)
         return expected
@@ -323,7 +329,14 @@ class ProposalCatalogTests(unittest.TestCase):
         self.assertIn('owner_edit_regions',r['messages'][1]['content'])
         views=engine.range_views(b,c,b.digest,spans,shown)
         self.assertEqual(set(r['line_view_ids']),set(views))
-        self._assert_path_only(r,with_repeated_path(lambda:frame(b,c,['v0:s2'],line_ranges=True)),spans,views)
+        grant,=ws.enforce_regions(b,b,c)
+        self.assertEqual((spans['v0:s2'].path,spans['v0:s2'].start,spans['v0:s2'].stop),
+                         (grant['path'],1600,3200))
+        self.assertLess(grant['current_stop'],spans['v0:s2'].start)
+        self.assertEqual({v.start for v in views.values()},{0,1600})
+        self.assertEqual(r['messages'][1]['content'].count('; EOL=CRLF:1;'),2)
+        self._assert_path_only(r,with_repeated_path(lambda:frame(b,c,['v0:s2'],line_ranges=True)),
+                               spans,views,context_span='v0:s2')
         for v in views.values():
             self.assertIn(line_edits.render_view(v,include_path=False),r['messages'][1]['content'])
         denied=anchor('v0:s2','# window-00-01','# bad')
