@@ -11,6 +11,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from harness import cli, line_edits as le, range_packet, workspace as w
+from harness.contract import Contract
+from harness.model import NativeEditError
 
 
 def sha(data):
@@ -349,6 +351,109 @@ class NativeSparseRangeTests(unittest.TestCase):
         self.assertEqual(w.apply_patch(changed,inv),self.base)
         self.assertEqual(r['range_receipt']['local_inverse_sha256'],r['inverse_sha256'])
         self.unchanged()
+
+        # Exact old full-report pins from the released implementation, not
+        # merely patch equality or elapsed time. Exercise the fresh identity
+        # branch, distinct equal snapshots, retained edits and canonical caps.
+        def snapshot(files):
+            return w.Snapshot({p:w.FileEntry(raw,0o444 if p=='guide.txt' else 0o640) for p,raw in files.items()},
+                              frozenset(p for p in files if p!='guide.txt'))
+        def basic(raw):
+            return snapshot({'a.txt':raw,'b.txt':b'old\n','guide.txt':b'reference\n'})
+        def contract(base):
+            return Contract.from_request('Edit selected data; preserve all other source.',
+                                         read_paths=sorted(base.files),edit_paths=sorted(base.editable))
+        def wire(f,row):
+            return json.dumps({'action':'propose','edits':[dict(view=v,first=1,last=1,new_lines=[row])
+                                                          for v in f['view_ids']]})
+        base=basic(b'head\r\nred\r\nlast\r\n')
+        eof=basic(b'head\r\nred')
+        equal=w.Snapshot(dict(base.files),base.editable)
+        self.assertEqual(equal,base);self.assertIsNot(equal,base)
+        retained=w.Snapshot({**base.files,'b.txt':w.FileEntry(b'prior\n',0o640)},base.editable)
+        before=b'# independently authored fixed neutral rows\n'*210+b'flag = "before"\n'+b'# untouched bytes follow\n'*150
+        repetitive=snapshot({**{f'p{i}.txt':before for i in range(5)},'guide.txt':b'reference\n'})
+        long=b'# '+b'x'*7697+b'\n'
+        near=snapshot({**{f'p{i}.txt':long for i in range(3)},'guide.txt':b'reference\n'})
+        cases=[
+            ('fresh-crlf',base,base,[('a.txt',2,2)],'green',b'head\r\ngreen\r\nlast\r\n',
+             'c2e44406b0c5345dcee7ff589826447428f269262032def4160cb0e6127f7cfa',
+             'e9a041e83e75e86762d5f24cb9f0df59129cfe56e047f163c106b39d835b2808',68,2),
+            ('fresh-eof',eof,eof,[('a.txt',2,2)],'green',b'head\r\ngreen',
+             '536241540446941409f4930e71b2cb014946935a978af0a29df16ab8eeb41691',
+             'fa9c058a710e8578025943fc68e9ebfe4102e86987d4e41c6c48cdd7c0d52b6a',115,2),
+            ('equal-distinct',base,equal,[('a.txt',2,2)],'green',b'head\r\ngreen\r\nlast\r\n',
+             'c2e44406b0c5345dcee7ff589826447428f269262032def4160cb0e6127f7cfa',
+             'e9a041e83e75e86762d5f24cb9f0df59129cfe56e047f163c106b39d835b2808',68,4),
+            ('retained',base,retained,[('a.txt',2,2)],'green',b'head\r\ngreen\r\nlast\r\n',
+             'f2c9cb540d11dc92aff012fc02ea3a5ba51e79c66236ad947c8f516994def4c5',
+             '2f52751a6d4a0295d3ffe4acb230a1e58939be8c1afcc6fce4cef6f3990cfd82',116,4),
+            ('repetitive',repetitive,repetitive,[(f'p{i}.txt',211,211) for i in range(5)],
+             'flag = "after"',before.replace(b'flag = "before"',b'flag = "after"'),
+             'd28e881159b26d61f44387ef5344d2aa073a2dff969ebc225379813b9d9d9402',
+             '8e98257d1136b1c9195ebe627d8c6ebe354f431cb5c474b65b851c80766b0335',1460,2),
+            ('near-cap',near,near,[(f'p{i}.txt',1,1) for i in range(3)],'# shorter',b'# shorter\n',
+             '5c46a1f3cceb13d665cc93de35a006afbe75823fe7bf41f601eb365ccc26ae23',
+             '7740f0bffad5bf28f336be1c3663d480f1e65cb41ae91f8d8ae8f6e4e352ee32',23250,2),
+        ]
+        for name,b,cur,windows,row,desired,pin,report_sha,size,count in cases:
+            with self.subTest(reuse=name):
+                old_b,old_cur=dict(b.files),dict(cur.files)
+                c=contract(b);selected=windows+[('guide.txt',1,1)]
+                f=range_packet.render(b,cur,c,selected)
+                self.assertEqual(f['frame_digest'],pin)
+                expected=w.Snapshot({**cur.files,**{p:w.FileEntry(desired,cur.files[p].mode)
+                                    for p,_,_ in windows}},cur.editable)
+                patches=[w.patch(b,expected),w.patch(cur,expected),w.patch(expected,b),w.patch(expected,cur)]
+                self.assertEqual(len(patches[0].encode()),size)
+                with patch.object(w,'patch',wraps=w.patch) as generate,patch.object(w,'apply_patch',wraps=w.apply_patch) as replay:
+                    r=range_packet.submit(b,cur,c,selected,pin,wire(f,row),native_labels=True)
+                self.assertEqual((generate.call_count,replay.call_count),(count,4))
+                draft=generate.call_args_list[0].args[1]
+                self.assertEqual(draft,expected)
+                gen_pairs=[(b,draft),(draft,b)] if count==2 else [(b,draft),(cur,draft),(draft,b),(draft,cur)]
+                for call,(a,z) in zip(generate.call_args_list,gen_pairs):
+                    self.assertIs(call.args[0],a);self.assertIs(call.args[1],z)
+                # All four strict forward/inverse checks still run in order,
+                # even when the same canonical text can be reused.
+                for call,source,diff in zip(replay.call_args_list,[b,cur,draft,draft],patches):
+                    self.assertIs(call.args[0],source);self.assertEqual(call.args[1],diff)
+                self.assertEqual(sha(json.dumps(r,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode('ascii')),report_sha)
+                self.assertEqual(r['diagnostic_patch'],patches[0])
+                rr=r['range_receipt']
+                self.assertEqual([rr[k] for k in ('cumulative_patch_sha256','local_patch_sha256','inverse_sha256','local_inverse_sha256')],
+                                 [sha(text.encode()) for text in patches])
+                self.assertEqual(w.apply_patch(b,patches[0]),expected)
+                self.assertEqual(w.apply_patch(cur,patches[1]),expected)
+                self.assertEqual(w.apply_patch(expected,patches[2]),b)
+                self.assertEqual(w.apply_patch(expected,patches[3]),cur)
+                self.assertEqual(dict(b.files),old_b);self.assertEqual(dict(cur.files),old_cur)
+
+        # The cap still refuses all output before any replay. The requested
+        # four existing oversized rows have no compact canonical alternative.
+        over=snapshot({f'p{i}.txt':long for i in range(4)})
+        selected=[(p,1,1) for p in sorted(over.files)]
+        c=contract(over);f=range_packet.render(over,over,c,selected)
+        with patch.object(w,'patch',wraps=w.patch) as generate,patch.object(w,'apply_patch',wraps=w.apply_patch) as replay:
+            with self.assertRaisesRegex(ValueError,'^canonical range patch or inverse exceeds byte limit$'):
+                range_packet.submit(over,over,c,selected,f['frame_digest'],wire(f,'# shorter'))
+        self.assertEqual(generate.call_count,2);replay.assert_not_called()
+        self.assertEqual(over,snapshot({f'p{i}.txt':long for i in range(4)}))
+
+        c=contract(base);selected=[('a.txt',2,2),('guide.txt',1,1)]
+        f=range_packet.render(base,base,c,selected)
+        for pin,action,error,message in (
+                ('0'*64,wire(f,'green'),ValueError,'stale or mismatched sparse range frame digest'),
+                (f['frame_digest'],wire(f,'red'),ValueError,'range_no_change'),
+                (f['frame_digest'],json.dumps({'action':'propose','edits':[dict(view=f['view_ids'][0],
+                 first=1,last=1,new_lines=[])]}),NativeEditError,'new_lines must be an array of 1..200 replacement lines')):
+            with self.subTest(refusal=message):
+                with patch.object(w,'patch',wraps=w.patch) as generate,patch.object(w,'apply_patch',wraps=w.apply_patch) as replay:
+                    with self.assertRaises(error) as exc:
+                        range_packet.submit(base,base,c,selected,pin,action,native_labels=True)
+                self.assertIs(type(exc.exception),error);self.assertEqual(str(exc.exception),message)
+                generate.assert_not_called();replay.assert_not_called()
+        self.assertEqual(base,basic(b'head\r\nred\r\nlast\r\n'))
 
     def test_refresh_retained_candidate_invalidates_all_prior_view_authority(self):
         rc,f=self.frame();self.assertEqual(rc,0)
