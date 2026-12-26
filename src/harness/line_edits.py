@@ -33,6 +33,19 @@ def _lines(data):
     if pos<len(data):
         yield pos,len(data),len(data),b""
 
+def terminator_runs(rows):
+    """Compact physical separator runs, in exact row order."""
+    labels = {b'\n':'LF', b'\r\n':'CRLF', b'\r':'CR', b'':'EOF'}
+    result=[]
+    for _,_,_,end in rows:
+        x=labels[end]
+        if result and result[-1][0]==x:
+            result[-1][1]+=1
+        else:
+            result.append([x,1])
+    return result
+
+
 def _boundary(data,i):
     return i==0 or i==len(data) or (data[i-1] in (10,13) and data[i-1:i+1]!=b"\r\n")
 

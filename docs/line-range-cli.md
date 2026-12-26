@@ -4,6 +4,8 @@
 
 Use `frame --line-ranges` and `propose --line-ranges` with the same repository, owner contract, disclosure flags, and frame digests. Eligible shown writable spans have a source label with the path, byte interval, `span=…` and `view=r:…`, immediately followed by `[r:… relative lines; N| is display only]` and numbered rows. The adjacent path is not repeated; both IDs and row contents are unchanged. The first number is **1 in that view**, not necessarily the first line in the file. The unchanged ordinary anchored edit is still available. Read-only text, read/search results, and unshown spans are not line edit grants.
 
+The numbered source label's `EOL=SEP:count,...` runs list physical row terminators in order: LF, CRLF, CR, or EOF (no terminator). This is metadata, not source or edit authority. The separate span label `EOF` means the span reaches file end. For a complete-file alias, use the chunk runs in whole-file row order.
+
 For example, if the host-issued view shows row 4 you want to replace, the JSON action is:
 ```json
 {"action":"propose","edits":[{"view":"r:<copy ID from the view>","first":4,"last":4,"new_lines":["    return item.strip()"]}]}

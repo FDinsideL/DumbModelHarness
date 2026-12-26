@@ -347,6 +347,69 @@ class ProposalCatalogTests(unittest.TestCase):
         sparse=range_packet.render(b,b,c,[[path,1,1]])
         self.assertIn(standalone,sparse['messages'][1]['content'])
 
+        # Equal byte lengths and logical rows, but different final-row edits.
+        target,guide='a-notes.txt','z-reference.txt'
+        cases=(
+            (b'alpha\r\nbeta','CRLF:1,EOF:1',[['CRLF',1],['EOF',1]],1,
+             ['alpha','beta','gamma'],b'alpha\r\nbeta\r\ngamma'),
+            (b'alpha\nbeta\n','LF:2',[['LF',2]],2,
+             ['beta','gamma'],b'alpha\nbeta\ngamma\n'),
+        )
+        for raw,eol,runs,first,rows,expected in cases:
+            with self.subTest(eol=eol):
+                files={target:ws.FileEntry(raw,0o640),guide:ws.FileEntry(b'GUIDE_ONLY_SENTINEL\r\n',0o444)}
+                b=ws.Snapshot(files,frozenset({target}))
+                c=Contract.from_request('Append gamma after beta.',read_paths=[target,guide],edit_paths=[target])
+                view=line_edits.issue(b,c,b.digest,target,0,len(raw))
+                r=frame(b,c,line_ranges=True)
+                self.assertEqual(len(raw),11)
+                self.assertEqual(r['line_view_ids'],[view.id])
+                msg=r['messages'][1]['content']
+                self.assertIn('; EOL='+eol+'; span=',msg)
+                self.assertIn('1|alpha\n2|beta',msg)
+                self.assertEqual(msg.count('; EOL='),1)
+                self.assertNotIn('GUIDE_ONLY_SENTINEL',msg)
+                guide_key,=(k for k,s in r['unissued_spans'].items() if s['path']==guide)
+                shown=frame(b,c,[guide_key],line_ranges=True)['messages'][1]['content']
+                self.assertIn('GUIDE_ONLY_SENTINEL',shown)
+                self.assertEqual(shown.count('; EOL='),1)
+                ordinary=frame(b,c)
+                self.assertNotIn('; EOL=',ordinary['messages'][1]['content'])
+                self.assertNotIn('EOL=SEP:count',ordinary['messages'][0]['content'])
+                sparse=range_packet.render(b,b,c,[[target,1,2]])
+                self.assertEqual(sparse['windows'][0]['terminators'],runs)
+                self.assertNotIn('; EOL=',sparse['messages'][1]['content'])
+                self.assertEqual(line_edits.render_view(view),
+                                 f'[{view.id} {target} relative lines; N| is display only]\n1|alpha\n2|beta')
+                if first==1:
+                    with self.assertRaisesRegex(ValueError,'line-count change needs one observed'):
+                        action(b,c,[dict(view=view.id,first=2,last=2,new_lines=['beta','gamma'])],line_ranges=True)
+                proposed=action(b,c,[dict(view=view.id,first=first,last=2,new_lines=rows)],line_ranges=True)
+                self.assertEqual((proposed['status'],proposed['observed_checks'],proposed['original_written']),
+                                 ('unverified',0,False))
+                after=ws.apply_patch(b,proposed['diagnostic_patch'])
+                self.assertEqual(after.files[target],ws.FileEntry(expected,0o640))
+                self.assertEqual(after.files[guide],files[guide])
+                self.assertEqual(ws.apply_patch(after,ws.patch(after,b)),b)
+                self.assertEqual(b.files,files)
+
+        raw='café\rA\nB\r\nC'.encode()
+        b=ws.Snapshot({target:ws.FileEntry(raw,0o640)},frozenset({target}))
+        short=Contract.from_request('x',read_paths=[target],edit_paths=[target])
+        r=frame(b,short,line_ranges=True)
+        self.assertIn('; EOL=CR:1,LF:1,CRLF:1,EOF:1;',r['messages'][1]['content'])
+        # The extra metadata is charged to the existing cap, not silently dropped.
+        count=65536-sum(len(m['content'].encode()) for m in r['messages'])+1
+        for overflow in (0,1):
+            bounded=Contract.from_request('x'*(count+overflow),read_paths=[target],edit_paths=[target])
+            if not overflow:
+                fitted=frame(b,bounded,line_ranges=True)
+                self.assertEqual(sum(len(m['content'].encode()) for m in fitted['messages']),65536)
+                self.assertIn('; EOL=CR:1,LF:1,CRLF:1,EOF:1;',fitted['messages'][1]['content'])
+            else:
+                with self.assertRaisesRegex(model.ModelError,'input byte limit'):
+                    frame(b,bounded,line_ranges=True)
+
     def test_all_view_and_read_enabled_surface_unchanged(self):
         # The read-enabled catalog must still carry every current span ID and
         # geometry, including those with no issued source. Shorten only its
@@ -389,6 +452,8 @@ class ProposalCatalogTests(unittest.TestCase):
                 self.assertIn('v0:r1',r['shown'])
                 spans,shown=engine.external_view(b,c.edit_paths,c.edit_paths[0],[],0,all_spans=True)
                 self._assert_path_only(r,with_repeated_path(make),spans,engine.range_views(b,c,b.digest,spans,shown))
+                self.assertEqual(r['messages'][1]['content'].count('; EOL=LF:1'),len(spans))
+                self.assertEqual(r['messages'][1]['content'].count('; EOL='),len(spans))
         # Inconsistent issued overlay on a hidden span still rejects.
         spans,shown=engine.external_view(b,c.edit_paths,c.edit_paths[0],[],0)
         v=line_edits.issue(b,c,b.digest,c.edit_paths[0],1600,3200)
@@ -398,6 +463,7 @@ class ProposalCatalogTests(unittest.TestCase):
         # Ten complete 1600-byte windows, beneath the ordinary 16 KiB cap.
         # Each ASCII path is 91 bytes; the source-section byte count keeps its
         # decimal width, so the exact role-content saving is 10 * (91 + 1).
+        # The separator note is 141 bytes and each single-LF view adds 10 bytes.
         b,c=fixture(1,10)
         make=lambda:frame(b,c,all_spans=True,line_ranges=True)
         current=make();legacy=with_repeated_path(make)
@@ -405,9 +471,9 @@ class ProposalCatalogTests(unittest.TestCase):
         views=engine.range_views(b,c,b.digest,spans,shown)
         self.assertEqual(len(views),10)
         self.assertEqual(len(c.edit_paths[0].encode()),91)
-        self.assertEqual(sum(len(m['content'].encode()) for m in legacy['messages']),21045)
+        self.assertEqual(sum(len(m['content'].encode()) for m in legacy['messages']),21286)
         self.assertEqual(self._assert_path_only(current,legacy,spans,views),920)
-        self.assertEqual(sum(len(m['content'].encode()) for m in current['messages']),20125)
+        self.assertEqual(sum(len(m['content'].encode()) for m in current['messages']),20366)
         assembled=engine.make_frame(c,spans,shown,anchored=True,proposal_only=True,issued=views)
         self.assertEqual(assembled.messages(),current['messages'])
         self.assertEqual(assembled.prompt_bytes,sum(len(m['content'].encode()) for m in current['messages']))

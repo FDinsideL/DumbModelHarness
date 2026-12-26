@@ -197,7 +197,9 @@ def _frame_policy(anchored: bool, proposal_only: bool, allow_find=False,allow_ra
     return (base + ' Alternative edits array, only for numbered writable views: '
             '[{"view":"issued ID","first":1,"last":1,"new_lines":["replacement line"]}]. '
             'One-based inclusive line numbers relative to that view. Replace whole lines; '
-            'do not copy N| labels or line endings. Do not mix edit forms.')
+            'do not copy N| labels or line endings. Do not mix edit forms.'
+            ' EOL=SEP:count runs follow rows; EOL EOF=no separator; span EOF=file end. Changing row count '
+            'needs exactly one non-EOF kind in selected rows.')
 
 
 def _base_policy(anchored: bool, proposal_only: bool, allow_find=False,allow_span_read=True) -> str:
