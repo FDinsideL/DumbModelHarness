@@ -156,6 +156,45 @@ class WholeContractRegionTests(unittest.TestCase):
         legacy=range_packet.render(self.b,self.b,contract(),windows)
         self.assertEqual([item["writable"] for item in legacy["windows"]],[True,True,True])
 
+        # An existing, explicitly granted test fixture is editable data, not
+        # a request to execute tests. All other proposal limits still apply.
+        with self.subTest(existing_fixture=True):
+            target,guide="tests/test_fixture.json","tests/reference.json"
+            raw=b'{\r\n  "expected": 1,\r\n  "keep": true\r\n}\r\n'
+            files={target:ws.FileEntry(raw,0o640),guide:ws.FileEntry(b"{}\n",0o444)}
+            base=ws.Snapshot(files,frozenset({target}))
+            doc=json.loads(Contract.from_request("Change the existing fixture expected value to 2 only.",
+                           read_paths=[target,guide],edit_paths=[target]).canonical_json())
+            pos=raw.index(b"1")
+            doc["scope"]["edit_regions"]=[grant(path=target,raw=raw,start=pos,stop=pos+1,mode=0o640)]
+            c=Contract.from_dict(doc)
+            windows=[(target,1,4),(guide,1,1)]
+            f=range_packet.render(base,base,c,windows)
+            policy=f["messages"][0]["content"]
+            restriction="No anchors/diffs, prose, commands, new files or test runs."
+            self.assertTrue(policy.endswith(restriction+" This is a proposal, not a verified patch."))
+            self.assertEqual(len(restriction.encode()),58)
+            self.assertEqual(f["prompt_bytes"],sum(len(m["content"].encode()) for m in f["messages"]))
+            self.assertEqual([item["writable"] for item in f["windows"]],[True,False])
+            self.assertIsNone(f["windows"][1]["view_id"])
+            selected,=f["view_ids"]
+            legal=dict(view=selected,first=2,last=2,new_lines=['  "expected": 2,'])
+            def submit(obj):
+                return range_packet.submit(base,base,c,windows,f["frame_digest"],json.dumps(obj))
+            proposed=submit({"action":"propose","edits":[legal]})
+            candidate=ws.apply_patch(base,proposed["diagnostic_patch"])
+            self.assertEqual(candidate.files,{**files,target:ws.FileEntry(raw.replace(b"1",b"2"),0o640)})
+            self.assertEqual(ws.apply_patch(candidate,ws.patch(candidate,base)),base)
+            self.assertEqual((proposed["range_receipt"]["observed_checks"],proposed["range_receipt"]["original_written"]),(0,False))
+            with self.assertRaisesRegex(ValueError,"expected one range proposal"):
+                submit({"action":"propose","edits":[legal],"run_tests":True})
+            with self.assertRaisesRegex(ValueError,"invalid window path"):
+                range_packet.render(base,base,c,[(target,1,4),("tests/new_fixture.json",1,1)])
+            with self.assertRaisesRegex(ws.ScopeDenied,"protected_bytes"):
+                submit({"action":"propose","edits":[legal,dict(view=selected,first=3,last=3,
+                                                               new_lines=['  "keep": false'])]})
+            self.assertEqual(base.files,files)
+
     def test_portable_and_structured_fail_closed(self):
         bundle={"schema":1,"contract":json.loads(self.c.canonical_json()),"files":{F:{"base64":base64.b64encode(RAW).decode(),"mode":0o644}}}
         with self.assertRaises(ws.ScopeDenied):
