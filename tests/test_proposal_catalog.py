@@ -25,6 +25,23 @@ def fixture(n=3, rows=5, sep=b'\n', scoped=False, *, section='x'*72, comment='')
     return b,Contract.from_dict(d)
 
 
+def required_entry_fixture(*, single=False, intent=None):
+    if intent is None:
+        intent=("Update the client protocol default and keep the legacy reference." if single
+                else "Update both protocol defaults and keep the legacy reference.")
+    guide,client,server="a_reference.py","b_client.py","c_server.py"
+    files={guide:ws.FileEntry(b"# reference\nLEGACY_PROTOCOL = 1\n",0o444),
+           client:ws.FileEntry("# client café\r\nDEFAULT_PROTOCOL = 1\r\n".encode(),0o640)}
+    if not single:
+        files[server]=ws.FileEntry(b"# server\nDEFAULT_PROTOCOL = 1",0o600)
+    b=ws.Snapshot(files,frozenset(p for p in files if p!=guide))
+    d=json.loads(Contract.from_request(intent,read_paths=list(files),edit_paths=sorted(b.editable)).canonical_json())
+    d["cases"]=[dict(id="keep",kind="preserve",argv=["python",guide],stdout="1\n",exit_code=0,source_id="request")]
+    d["cases"] += [dict(id=f"change-{i}",kind="change",argv=["python",p],stdout="2\n",exit_code=0,source_id="request")
+                   for i,p in enumerate(sorted(b.editable))]
+    return b,d
+
+
 def frame(b,c,reads=(),**opts):
     return engine.diagnostic(b,c,reads,proposal_only=True,anchored=True,**opts)
 
@@ -217,6 +234,86 @@ class ProposalCatalogTests(unittest.TestCase):
                     with self.assertRaisesRegex(anchors.AnchorError,'span_not_issued'):
                         action(b,cap,[anchor('v0:s2','rate = 1','rate = 2')])
         self.assertEqual(b.files,files)
+
+    def test_required_change_entries_default_matches_explicit_complete_views(self):
+        old,new="DEFAULT_PROTOCOL = 1","DEFAULT_PROTOCOL = 2"
+        for single in (True,False):
+            b,d=required_entry_fixture(single=single)
+            for reverse in (False,True):
+                c=Contract.from_dict({**d,"cases":d["cases"][:1]+(d["cases"][:0:-1] if reverse else d["cases"][1:])})
+                reads=[f"v0:s{i+2}" for i in range(len(b.editable))]
+                for anchored,numbered in ((True,False),(False,False),(True,True)):
+                    with self.subTest(single=single,reverse=reverse,anchored=anchored,numbered=numbered):
+                        opts=dict(proposal_only=True,anchored=anchored,line_ranges=numbered)
+                        r=engine.diagnostic(b,c,(),**opts)
+                        self.assertEqual(r,engine.diagnostic(b,c,reads,**opts))
+                        self.assertEqual(r["shown"],["v0:s1",*reads])
+                        self.assertNotIn("unissued_spans",r)
+                        paths=sorted(b.editable)
+                        if numbered:
+                            views=[line_edits.issue(b,c,b.digest,p,0,len(b.files[p].data)) for p in paths]
+                            self.assertEqual(set(r["line_view_ids"]),{v.id for v in views})
+                            edits=[dict(view=v.id,first=2,last=2,new_lines=[new]) for v in views]
+                        elif anchored:
+                            edits=[anchor(k,old,new) for k in reads]
+                        else:
+                            edits=[dict(span=k,replacement=b.files[p].data.decode().replace(old,new)) for k,p in zip(reads,paths)]
+                        submit=dict(action=json.dumps(dict(action="propose",edits=edits)),expected_base=b.digest,expected_contract=c.digest)
+                        p=engine.diagnostic(b,c,(),**opts,**submit)
+                        self.assertEqual(p,engine.diagnostic(b,c,reads,**opts,**submit))
+                        self.assertEqual((p["status"],p["observed_checks"],p["original_written"]),("unverified",0,False))
+                        after=ws.apply_patch(b,p["diagnostic_patch"])
+                        expected=ws.Snapshot({p:ws.FileEntry(e.data.replace(old.encode(),new.encode()),e.mode) if p in b.editable else e
+                                              for p,e in b.files.items()},b.editable)
+                        self.assertEqual(after,expected)
+                        self.assertEqual(ws.apply_patch(after,ws.patch(after,b)),b)
+                        self.assertEqual(b.files["a_reference.py"].mode,0o444)
+                if not single:
+                    # An explicit single read must not silently issue the second.
+                    self.assertEqual(frame(b,c,["v0:s2"])["shown"],["v0:s1","v0:s2"])
+                    self.assertEqual(frame(b,c,all_spans=True)["shown"],["v0:s1","v0:s2","v0:s3"])
+
+    def test_required_change_entries_default_all_or_prior_selection(self):
+        b,d=required_entry_fixture();c=Contract.from_dict(d)
+        guide,client,server=sorted(b.files)
+        keep,ca,cb=d["cases"]
+        declarations=(
+            [keep],[],[keep,ca],[keep,ca,{**cb,"required":False}],
+            [keep,ca,{**cb,"argv":["python",guide,"other"]}],[ca,keep,cb],
+        )
+        for cases in declarations:
+            ct=Contract.from_dict({**d,"cases":cases})
+            self.assertEqual(frame(b,ct),frame(b,ct,["v0:s1"]))
+        for raw in (b"",b"\xff",b"# binary marker\0\n",b"#"+b"x"*1598+b"\n"+b.files[client].data,
+                    b"#"+b"x"*4100+b"\n"+b.files[client].data):
+            t=ws.Snapshot({**b.files,client:ws.FileEntry(raw,b.files[client].mode)},b.editable)
+            self.assertEqual(frame(t,c),frame(t,c,["v0:s1"]))
+        regions=[dict(path=p,start=0,stop=len(b.files[p].data),operation="replace",mode=b.files[p].mode,
+                      source_sha256=b.files[p].digest,source_id="request") for p in (client,server)]
+        full=Contract.from_dict({**d,"scope":{**d["scope"],"edit_regions":regions}})
+        self.assertEqual(frame(b,full),frame(b,full,["v0:s2","v0:s3"]))
+        partial=[{**regions[0],"start":b.files[client].data.index(b"DEFAULT_PROTOCOL")},regions[1]]
+        ct=Contract.from_dict({**d,"scope":{**d["scope"],"edit_regions":partial}})
+        self.assertEqual(frame(b,ct),frame(b,ct,["v0:s1"]))
+        with self.assertRaises(ws.ScopeDenied):
+            action(b,ct,[anchor("v0:s2","# client café","# changed outside"),anchor("v0:s3","DEFAULT_PROTOCOL = 1","DEFAULT_PROTOCOL = 2")],["v0:s2","v0:s3"])
+        with self.assertRaises(anchors.AnchorError):
+            action(b,c,[anchor("v0:s2","DEFAULT_PROTOCOL = 1","DEFAULT_PROTOCOL = 2"),
+                        anchor("v0:s1","LEGACY_PROTOCOL = 1","LEGACY_PROTOCOL = 2")])
+        # Compute the exact existing complete frame cap, without inventing a
+        # new byte limit or falling back to a partially selected target.
+        _,short=required_entry_fixture(intent="x");sc=Contract.from_dict(short)
+        count=65536-sum(len(m["content"].encode()) for m in frame(b,sc,["v0:s2","v0:s3"])["messages"])+1
+        for overflow in (0,1):
+            _,bound=required_entry_fixture(intent="x"*(count+overflow));bc=Contract.from_dict(bound)
+            r=frame(b,bc)
+            if not overflow:
+                self.assertEqual(r,frame(b,bc,["v0:s2","v0:s3"]))
+                self.assertEqual(sum(len(m["content"].encode()) for m in r["messages"]),65536)
+            else:
+                self.assertEqual(r,frame(b,bc,["v0:s1"]))
+                with self.assertRaisesRegex(model.ModelError,"input byte limit"):
+                    frame(b,bc,["v0:s2","v0:s3"])
 
     def test_scope_and_numbered_crlf_stay_exact(self):
         b,c=fixture(3,5,b'\r\n',True)

@@ -44,6 +44,19 @@ snapshot/repair bindings apply; path-level editability does not override any
 owner byte-region restriction. Interactive read-enabled runs and portable
 read-enabled frames keep their existing catalogs in the model messages.
 
+For an ordinary initial proposal without explicit reads or `--all`, a first
+read-only view may be retained with the one or two complete writable views
+identified by required change cases. This applies only when those direct case
+entry paths exactly match the owner's editable paths, every target is already
+a complete captured span, and any byte-region grants cover full-file
+replacement. A missing or partial target (or a frame that would exceed the
+existing cap) keeps the prior default selection; there is no partial automatic
+selection. The selected frame and proposal are identical to repeating the
+corresponding existing explicit reads. No case grants edit permission, no test
+runs, and the additional displayed bytes count normally. Explicit reads,
+already-writable initial views, case-free selection and repair/live behavior
+stay unchanged.
+
 The unchanged 65,536-byte frame cap counts model message content, **not** the
 entire controller JSON. In a neutral 600-span control with 1,600 source bytes
 issued, the model message content was 5,545 UTF-8 bytes; the complete CLI

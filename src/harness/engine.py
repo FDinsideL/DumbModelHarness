@@ -452,17 +452,37 @@ def diagnostic(base, contract, reads, *, anchored=False, all_spans=False, action
     def render(visible, views):
         return make_frame(contract,spans,visible,evidence,anchored=anchored,proposal_only=proposal_only,owner_regions=owner_regions,complete_alias=alias,owner_full_label=all_spans and not line_ranges,**({"issued":views} if views else {}))
     frame = None
-    # For a case-free default, keep the existing read-only context and open
-    # the sole complete writable span if it fits. Never renumber or widen a
-    # partial grant; explicit reads and the existing two-extra-view bound stay.
-    if (proposal_only and observation is None and not contract.cases and not reads
-            and not all_spans and len(contract.edit_paths)==1
+    # Retain the default read-only context. Select only already authorized,
+    # complete writable spans within the existing two-extra-view budget.
+    if (proposal_only and observation is None and not reads
+            and not all_spans and 1<=len(contract.edit_paths)<=2
             and set(base.files)==set(contract.read_paths)
             and base.editable==frozenset(contract.edit_paths)
             and not any(spans[key].write for key in shown)):
-        writable=[key for key,span in spans.items() if span.write and span.start==0 and span.eof]
-        if len(writable)==1:
-            extra=shown|{writable[0]}
+        selected=[]
+        if not contract.cases and len(contract.edit_paths)==1:
+            # Preserve the existing case-free, single-target behavior.
+            writable=[key for key,span in spans.items() if span.write and span.start==0 and span.eof]
+            if len(writable)==1:
+                selected=writable
+        elif contract.cases and not getattr(contract,"change_obligations",()):
+            # Required change cases identify entry paths, not inferred edit
+            # authority. Only a complete match with the owner's edit set
+            # makes this default unambiguous. Partial grants remain explicit.
+            targets={c.argv[1] for c in contract.cases if c.required and c.kind=="change"}
+            if targets==base.editable and all(
+                    r["operation"]=="replace"
+                    and r["original_start"]==r["current_start"]==0
+                    and r["original_stop"]==r["current_stop"]==len(base.files[r["path"]].data)
+                    for r in owner_regions):
+                complete={key:span.path for key,span in spans.items()
+                          if span.path in targets and span.write and span.start==0 and span.eof
+                          and span.stop==len(base.files[span.path].data)
+                          and span.old==base.files[span.path].data and b"\0" not in span.old}
+                if len(complete)==len(targets) and set(complete.values())==targets:
+                    selected=list(complete)
+        if selected:
+            extra=shown|set(selected)
             views=range_views(base,contract,base.digest,spans,extra) if anchored and line_ranges else {}
             try:
                 frame=render(extra,views)
