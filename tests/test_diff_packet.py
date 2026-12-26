@@ -3,6 +3,7 @@ import contextlib,io,json,tempfile,unittest
 from pathlib import Path
 from dataclasses import replace
 from hashlib import sha256
+from unittest.mock import patch
 from harness import cli,diff_packet,range_packet,engine,workspace as w
 from harness.contract import Contract,EditRegion,Permission,Source,Case
 class NativeWire(unittest.TestCase):
@@ -383,6 +384,50 @@ class StaticPublicCaseProjection(unittest.TestCase):
                     f=mod.render(self.base,current,c,selection)
                     self.assertNotIn(self.PREFIX,f['messages'][1]['content'])
                     self.assertEqual((f['frame_digest'],sha256(f['messages'][1]['content'].encode()).hexdigest(),f['prompt_bytes'],f['source_bytes'],f.get('view_ids',[])),(pin,user,cost,source,views))
+
+        # Exact pre-optimization frame pins at the 16-window limit. Count
+        # real Snapshot digest getter calls by identity, not elapsed time.
+        target,guide='a.txt','guide.txt'
+        raw=b''.join(f'row {n:02d}\r\n'.encode() for n in range(1,17))
+        base=w.Snapshot({target:w.FileEntry(raw,0o640),guide:w.FileEntry(b'reference\n',0o444)},frozenset({target}))
+        current=w.Snapshot({**base.files,target:w.FileEntry(raw.replace(b'row 01',b'new 01',1),0o640)},base.editable)
+        c=Contract.from_request('Change the selected rows, preserving the reference.',read_paths=[target,guide],edit_paths=[target])
+        windows=[(target,n,n) for n in range(1,17)]
+        getter=w.Snapshot.digest.fget
+        calls=[]
+        def counted(tree):
+            calls.append(tree)
+            return getter(tree)
+        for state,cur,pin,user,view_pin,base_calls in (
+                ('fresh',base,'daad4617580e3613ec1ef06cf884663e59d5141f1599721cab82fa7d6b1f5c35',
+                 '03cc03a4cbb9d15a6b30727e257bdce62f06cb07a17d66bd8144f00a7a689701',
+                 '98fd6cb0ccd1ae86e32dfeb9964aca53b2f5666d4d2000bc8b9a7f566cfcf2a8',18),
+                ('retained',current,'1f6880433a9d39808de39372b923112fb5ddf8a8ba4537149638ff18ecab91a4',
+                 '3e4a0942741725027c37225fc37e2ae97679ee77f53db1cf14177627fcdec716',
+                 'b12500a12b74620608c4bcf46c8f266cd22cbcb03d288abd50f0195f31597acf',1)):
+            with self.subTest(state=state,windows=16):
+                calls.clear()
+                with patch.object(w.Snapshot,'digest',property(counted)):
+                    f=range_packet.render(base,cur,c,windows)
+                self.assertEqual(len(calls),18)
+                self.assertEqual(sum(tree is base for tree in calls),base_calls)
+                self.assertEqual(sum(tree is cur for tree in calls),18 if cur is base else 17)
+                self.assertEqual((f['frame_digest'],sha256(f['messages'][1]['content'].encode()).hexdigest(),
+                                  f['prompt_bytes'],f['source_bytes']),(pin,user,7549,128))
+                self.assertEqual(len(f['view_ids']),16)
+                self.assertEqual(sha256(json.dumps(f['view_ids'],separators=(',',':')).encode()).hexdigest(),view_pin)
+                self.assertEqual(f['view_ids'],[row['view_id'] for row in f['windows']])
+
+        for selected,reason,count in (
+                ([(guide,1,1)],'no writable range views issued',0),
+                ([(guide,1,1),('missing.txt',1,1)],'invalid window path or physical row range',0),
+                ([(target,1,1),(target,1,1)],'overlapping or repeated windows',2)):
+            with self.subTest(early_refusal=reason):
+                calls.clear()
+                with patch.object(w.Snapshot,'digest',property(counted)):
+                    with self.assertRaisesRegex(ValueError,reason):
+                        range_packet.render(base,base,c,selected)
+                self.assertEqual(len(calls),count)
 
     def test_case_stdout_counts_exact_frame_limit_both_routes_and_replay(self):
         initial=replace(self.contracts['none'],cases=(Case('bound','change',('python','a.py'),'request',stdout='x'),))
